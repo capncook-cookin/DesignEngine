@@ -42,7 +42,7 @@
 - Create: `engine/src/lib.rs`
 - Create: `engine/src/error.rs`
 - Create: `engine/src/graph/mod.rs`, `engine/src/graph/value.rs`
-- Create: `engine/src/gpu/mod.rs`, `engine/src/gpu/texture.rs`
+- Create: `engine/src/gpu/mod.rs`, `engine/src/gpu/texture.rs`, `engine/src/gpu/context.rs`
 - Test: unit tests in `engine/src/graph/value.rs`, `engine/src/gpu/texture.rs`
 
 **Interfaces:**
@@ -58,6 +58,7 @@
   - `pub struct DeviceId(pub u64); pub struct TextureId(pub u64); pub enum OwnerTag { Node(NodeId), Pool, Transient, Viewer }`
   - `pub struct TextureDesc { pub width: u32, pub height: u32, pub format: wgpu::TextureFormat, pub usage: wgpu::TextureUsages, pub mip_levels: u32, pub sample_count: u32 }` with `pub fn bytes(&self) -> u64` (sum all mips, block size from format)
   - `pub struct TextureHandle(Arc<PooledTexture>)` cloneable; `new(wgpu::Texture, TextureDesc, OwnerTag, Option<Arc<dyn Fn(Reclaimed) + Send + Sync>>)`, `texture()`, `desc()`, `bytes()`, `mark_submission(SubmissionIndex)`, `last_submission() -> Option<SubmissionIndex>`; on last drop, takes the `wgpu::Texture` and calls the recycle callback with `Reclaimed { texture, desc, last_submission }` if set.
+  - `pub struct GpuConfig { pub texture_budget_bytes: u64 }` (`Default` = 512 MiB) and `pub struct GpuContext { device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>, info: wgpu::AdapterInfo, config: GpuConfig }` with `from_device(...) -> Self`, `device()`, `queue()`, `info()`, `config()`. Task 6 extends this struct with pool/headless/readback; defining it here lets `NodeCookCtx.gpu: Option<&mut GpuContext>` compile in Task 3–4.
 
 - [ ] **Step 1: Create workspace and module skeleton** with dependencies `wgpu`, `serde = { version = "1", features = ["derive"] }`, `serde_json = "1"`, `thiserror = "2"`, `bytemuck = { version = "1", features = ["derive"] }`, `image = "0.25"`, `pollster = "0.4"`, `log = "0.4"`, `env_logger = "0.11"`. Use latest stable `wgpu` at implementation time; commit `Cargo.lock`.
 
@@ -83,7 +84,7 @@ fn reference_texture_sizes() {
 
 - [ ] **Step 3: Run `cargo test -p design_engine`** — expect FAIL (types missing).
 
-- [ ] **Step 4: Implement** `value.rs`, `error.rs`, `texture.rs` per Interfaces. `TextureDesc::bytes()` sums `max(1, width >> i) * max(1, height >> i) * format.block_copy_size(None).unwrap_or(4) as u64` over `0..mip_levels`.
+- [ ] **Step 4: Implement** `value.rs`, `error.rs`, `texture.rs`, `context.rs` per Interfaces. `TextureDesc::bytes()` sums `max(1, width >> i) * max(1, height >> i) * format.block_copy_size(None).unwrap_or(4) as u64` over `0..mip_levels`.
 
 - [ ] **Step 5: Run `cargo test -p design_engine`** — expect PASS.
 
