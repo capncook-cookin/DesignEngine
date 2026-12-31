@@ -1,8 +1,13 @@
-use crate::error::GpuError;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+use crate::error::{CookError, GpuError};
+use crate::gpu::pipeline::PipelineCache;
+use crate::gpu::shader::{compile_wgsl, hash_source};
+use crate::gpu::texture::{OwnerTag, TextureDesc, TextureHandle};
 use crate::gpu::context::GpuContext;
 use crate::gpu::pipeline::{BindGroupLayoutDesc, BindingDesc, PipelineDesc, layout_entries};
-use crate::gpu::shader::compile_wgsl;
-use crate::gpu::texture::TextureHandle;
 
 pub struct BlitResources {
     pub module: wgpu::ShaderModule,
@@ -40,6 +45,153 @@ impl BlitResources {
             bgl,
             sampler,
         })
+    }
+}
+
+pub struct FragmentPass {
+    pub name: String,
+    pub path: PathBuf,
+    pub bgl_desc: BindGroupLayoutDesc,
+    pub bgl: wgpu::BindGroupLayout,
+    pub sampler: wgpu::Sampler,
+    module: wgpu::ShaderModule,
+    hash: u64,
+    mtime: Option<SystemTime>,
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    error: Option<String>,
+}
+
+impl FragmentPass {
+    pub fn builtin(
+        device: &wgpu::Device,
+        pipelines_cache: &PipelineCache,
+        name: &str,
+        source: &str,
+        bgl_desc: BindGroupLayoutDesc,
+        filter: wgpu::FilterMode,
+    ) -> Result<Self, GpuError> {
+        let module = compile_wgsl(device, &format!("{name}.wgsl"), source).map_err(GpuError::Other)?;
+        let hash = hash_source(source);
+        let bgl = pipelines_cache.bind_group_layout(device, &bgl_desc);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some(&format!("{name} sampler")),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: filter,
+            min_filter: filter,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("shaders")
+            .join(format!("{name}.wgsl"));
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        Ok(Self {
+            name: name.to_string(),
+            path,
+            bgl_desc,
+            bgl,
+            sampler,
+            module,
+            hash,
+            mtime,
+            pipelines: HashMap::new(),
+            error: None,
+        })
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        pipelines_cache: &PipelineCache,
+        target_format: wgpu::TextureFormat,
+        blend: Option<wgpu::BlendState>,
+    ) -> Result<wgpu::RenderPipeline, CookError> {
+        let cur_mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        if cur_mtime.is_some() && cur_mtime != self.mtime {
+            self.mtime = cur_mtime;
+            match std::fs::read_to_string(&self.path)
+                .map_err(|e| e.to_string())
+                .and_then(|src| {
+                    compile_wgsl(device, &self.name, &src).map(|m| (m, hash_source(&src)))
+                }) {
+                Ok((new_module, new_hash)) => {
+                    let built = pipelines_cache.render_pipeline(
+                        device,
+                        PipelineDesc {
+                            shader_name: self.name.clone(),
+                            shader_hash: new_hash,
+                            shader: new_module.clone(),
+                            entry_point: "fs_main".into(),
+                            target_format,
+                            blend,
+                            bind_group_layouts: vec![self.bgl_desc.clone()],
+                        },
+                    );
+                    match built {
+                        Ok(p) => {
+                            self.module = new_module;
+                            self.hash = new_hash;
+                            self.pipelines.insert(target_format, p.clone());
+                            self.error = None;
+                            return Ok(p);
+                        }
+                        Err(e) => self.error = Some(e.to_string()),
+                    }
+                }
+                Err(msg) => {
+                    self.error = Some(msg);
+                }
+            }
+        }
+
+        if let Some(p) = self.pipelines.get(&target_format) {
+            return Ok(p.clone());
+        }
+        let p = pipelines_cache
+            .render_pipeline(
+                device,
+                PipelineDesc {
+                    shader_name: self.name.clone(),
+                    shader_hash: self.hash,
+                    shader: self.module.clone(),
+                    entry_point: "fs_main".into(),
+                    target_format,
+                    blend,
+                    bind_group_layouts: vec![self.bgl_desc.clone()],
+                },
+            )
+            .map_err(|e| CookError::Error(e.to_string()))?;
+        self.pipelines.insert(target_format, p.clone());
+        Ok(p)
+    }
+}
+
+impl GpuContext {
+    pub fn create_render_target(
+        &self,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Result<TextureHandle, GpuError> {
+        let desc = TextureDesc {
+            width,
+            height,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            mip_levels: 1,
+            sample_count: 1,
+        };
+        self.pool
+            .allocate(&self.device, &self.queue, desc, OwnerTag::Transient)
+            .map_err(GpuError::from)
     }
 }
 

@@ -376,6 +376,10 @@ impl GraphRuntime {
         &self.stats
     }
 
+    pub fn gpu(&self) -> Option<&GpuContext> {
+        self.gpu.as_ref()
+    }
+
     fn output_version(&self, node: NodeId, port: &str) -> Option<u64> {
         let rt = self.nodes.get(&node)?;
         let spec = self.registry.get(&rt.kind)?;

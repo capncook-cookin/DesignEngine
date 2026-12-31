@@ -1,0 +1,84 @@
+pub mod blur;
+pub mod color;
+pub mod composite;
+pub mod feedback;
+pub mod image;
+pub mod resize;
+pub mod transform;
+
+use crate::error::{CookError, GraphError};
+use crate::gpu::context::GpuContext;
+use crate::gpu::texture::TextureHandle;
+use crate::graph::node::NodeCookCtx;
+use crate::graph::param::{ParamSpec, ParamType, ParamValue};
+use crate::graph::registry::NodeRegistry;
+use crate::graph::value::{ColorSpace, TextureRef, Value};
+
+pub fn register_core_ops(registry: &mut NodeRegistry) -> Result<(), GraphError> {
+    registry.register(image::spec())?;
+    registry.register(resize::spec())?;
+    registry.register(color::spec())?;
+    registry.register(transform::spec())?;
+    registry.register(blur::spec())?;
+    registry.register(composite::spec())?;
+    registry.register(feedback::spec())?;
+    Ok(())
+}
+
+pub(crate) fn float_param(
+    key: &str,
+    default: f64,
+    min: f64,
+    max: f64,
+    step: f64,
+) -> ParamSpec {
+    ParamSpec {
+        key: key.into(),
+        label: key.into(),
+        ty: ParamType::Float { min, max, step },
+        default: ParamValue::Float(default),
+    }
+}
+
+pub(crate) fn int_param(key: &str, default: i64, min: i64, max: i64) -> ParamSpec {
+    ParamSpec {
+        key: key.into(),
+        label: key.into(),
+        ty: ParamType::Int { min, max },
+        default: ParamValue::Int(default),
+    }
+}
+
+pub(crate) fn input_texture<'a>(
+    inputs: &'a [Option<Value>],
+    idx: usize,
+    port_name: &str,
+) -> Result<&'a TextureRef, CookError> {
+    match inputs.get(idx).and_then(|v| v.as_ref()) {
+        Some(Value::Texture(t)) => Ok(t),
+        Some(other) => Err(CookError::Error(format!(
+            "input '{port_name}' expected Texture, got {:?}",
+            other.port_type()
+        ))),
+        None => Err(CookError::Error(format!(
+            "input '{port_name}' not connected"
+        ))),
+    }
+}
+
+pub(crate) fn require_gpu<'a>(ctx: &'a mut NodeCookCtx<'_>) -> Result<&'a mut GpuContext, CookError> {
+    ctx.gpu
+        .as_deref_mut()
+        .ok_or_else(|| CookError::Error("GPU context unavailable".into()))
+}
+
+pub(crate) fn color_value(
+    handle: TextureHandle,
+    source_frame_id: Option<u64>,
+) -> Value {
+    Value::Texture(TextureRef {
+        handle,
+        source_frame_id,
+        color_space: ColorSpace::Srgb,
+    })
+}
