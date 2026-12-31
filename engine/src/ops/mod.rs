@@ -1,8 +1,10 @@
 pub mod blur;
+pub mod capture;
 pub mod color;
 pub mod composite;
 pub mod feedback;
 pub mod image;
+pub mod output;
 pub mod resize;
 pub mod transform;
 
@@ -22,6 +24,8 @@ pub fn register_core_ops(registry: &mut NodeRegistry) -> Result<(), GraphError> 
     registry.register(blur::spec())?;
     registry.register(composite::spec())?;
     registry.register(feedback::spec())?;
+    registry.register(output::spec())?;
+    registry.register(capture::spec())?;
     Ok(())
 }
 

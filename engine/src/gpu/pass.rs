@@ -320,7 +320,36 @@ impl GpuContext {
                 "blit destination requires RENDER_ATTACHMENT usage".into(),
             ));
         }
+        let dst_view = dst
+            .texture()
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.blit_timed_to_view(
+            encoder,
+            src,
+            &dst_view,
+            dst.desc().format,
+            timer_token,
+        )
+    }
 
+    pub fn blit_to_view(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &TextureHandle,
+        dst_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+    ) -> Result<(), GpuError> {
+        self.blit_timed_to_view(encoder, src, dst_view, target_format, None)
+    }
+
+    pub fn blit_timed_to_view(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &TextureHandle,
+        dst_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        timer_token: Option<&crate::gpu::timer::GpuTimerToken>,
+    ) -> Result<(), GpuError> {
         let mut guard = self
             .blit_cache
             .lock()
@@ -337,16 +366,13 @@ impl GpuContext {
                 shader_hash: 1,
                 shader: res.module.clone(),
                 entry_point: "fs_main".into(),
-                target_format: dst.desc().format,
+                target_format,
                 blend: None,
                 bind_group_layouts: vec![res.bgl_desc.clone()],
             },
         )?;
 
         let src_view = src
-            .texture()
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let dst_view = dst
             .texture()
             .create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -365,7 +391,7 @@ impl GpuContext {
         });
         drop(guard);
 
-        self.run_fullscreen_to_view_timed(encoder, &pipeline, &bind_group, &dst_view, timer_token);
+        self.run_fullscreen_to_view_timed(encoder, &pipeline, &bind_group, dst_view, timer_token);
         Ok(())
     }
 }
