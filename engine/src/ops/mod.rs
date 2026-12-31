@@ -1,4 +1,5 @@
 pub mod blur;
+pub mod camera;
 pub mod capture;
 pub mod color;
 pub mod composite;
@@ -26,6 +27,7 @@ pub fn register_core_ops(registry: &mut NodeRegistry) -> Result<(), GraphError> 
     registry.register(feedback::spec())?;
     registry.register(output::spec())?;
     registry.register(capture::spec())?;
+    registry.register(camera::spec())?;
     Ok(())
 }
 
