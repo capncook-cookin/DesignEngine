@@ -75,7 +75,7 @@ pub enum FormatError {
     Io(String),
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, Clone)]
 pub enum CookError {
     #[error("not ready")]
     NotReady,
