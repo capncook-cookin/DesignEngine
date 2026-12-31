@@ -277,7 +277,9 @@ impl GpuContext {
         encoder: wgpu::CommandEncoder,
         textures: &[&TextureHandle],
     ) -> Option<wgpu::SubmissionIndex> {
+        let t0 = std::time::Instant::now();
         let sub = self.queue.submit([encoder.finish()]);
+        self.add_submit_micros(t0.elapsed().as_micros() as u64);
         if let Some(idx) = &sub {
             for t in textures {
                 t.mark_submission(idx.clone());

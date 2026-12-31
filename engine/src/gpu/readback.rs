@@ -83,7 +83,9 @@ pub(crate) fn upload_bytes(
             depth_or_array_layers: 1,
         },
     );
+    let t_submit = std::time::Instant::now();
     let sub = gpu.queue.submit([encoder.finish()]);
+    gpu.add_submit_micros(t_submit.elapsed().as_micros() as u64);
     if let Some(idx) = sub {
         handle.mark_submission(idx);
     }
@@ -146,7 +148,9 @@ pub(crate) fn readback_bytes(
             depth_or_array_layers: 1,
         },
     );
+    let t_submit = std::time::Instant::now();
     let sub = gpu.queue.submit([encoder.finish()]);
+    gpu.add_submit_micros(t_submit.elapsed().as_micros() as u64);
     if let Some(idx) = &sub {
         handle.mark_submission(idx.clone());
     }
@@ -157,10 +161,12 @@ pub(crate) fn readback_bytes(
         .map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
+    let t_wait = std::time::Instant::now();
     let _ = gpu.device.poll(wgpu::PollType::Wait {
         submission_index: sub,
         timeout: None,
     });
+    gpu.add_wait_micros(t_wait.elapsed().as_micros() as u64);
     rx.recv()
         .map_err(|e| GpuError::Other(format!("readback channel: {e}")))?
         .map_err(|e| GpuError::Other(format!("readback map: {e}")))?;

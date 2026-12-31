@@ -200,7 +200,44 @@ impl GraphRuntime {
         self.stats.frame_id = frame.frame_id;
         self.stats.last_frame_id = frame.frame_id;
         self.stats.cooked_this_frame = 0;
+        self.stats.cpu_prepare_us = 0;
+        self.stats.cpu_submit_us = 0;
+        self.stats.cpu_wait_us = 0;
+        self.stats.gpu_execution_us = None;
+        self.stats.dropped_frames = 0;
+        if let Some(gpu) = self.gpu.as_ref() {
+            let (upload, readback) = gpu.take_io_counters();
+            let (submit_us, wait_us) = gpu.take_phase_micros();
+            self.stats.upload_bytes = upload;
+            self.stats.readback_bytes = readback;
+            self.stats.cpu_submit_us = submit_us;
+            self.stats.cpu_wait_us = wait_us;
+            gpu.poll();
+            self.stats.gpu_execution_us = gpu.resolve_timers();
+            self.stats.texture_bytes = gpu.bytes_used();
+        } else {
+            self.stats.upload_bytes = 0;
+            self.stats.readback_bytes = 0;
+            self.stats.gpu_execution_us = None;
+            self.stats.texture_bytes = 0;
+        }
         self.recompute_cached_texture_bytes();
+    }
+
+    pub fn report_dropped_frames(&mut self, count: u64) {
+        self.stats.dropped_frames += count;
+    }
+
+    fn flush_gpu_phase_stats(&mut self) {
+        if let Some(gpu) = self.gpu.as_ref() {
+            let (submit_us, wait_us) = gpu.take_phase_micros();
+            self.stats.cpu_submit_us += submit_us;
+            self.stats.cpu_wait_us += wait_us;
+            let (upload, readback) = gpu.take_io_counters();
+            self.stats.upload_bytes += upload;
+            self.stats.readback_bytes += readback;
+            self.stats.texture_bytes = gpu.bytes_used();
+        }
     }
 
     fn ensure_frame(&mut self, frame: &FrameContext) {
@@ -285,6 +322,7 @@ impl GraphRuntime {
         }
 
         let capture = self.pending_capture.contains(&node);
+        let t0 = std::time::Instant::now();
         let result = {
             let gpu = self.gpu.as_mut();
             let rt = self.nodes.get_mut(&node).unwrap();
@@ -297,6 +335,8 @@ impl GraphRuntime {
                 capture_triggered: capture,
             })
         };
+        self.stats.cpu_prepare_us += t0.elapsed().as_micros() as u64;
+        self.flush_gpu_phase_stats();
         self.stats.cook_count += 1;
         self.stats.cooked_this_frame += 1;
         match result {
@@ -544,6 +584,7 @@ impl GraphRuntime {
                 }
             }
 
+            let t0 = std::time::Instant::now();
             let cook_result: Result<Outputs, CookError> = {
                 let gpu = self.gpu.as_mut();
                 let rt = self.nodes.get_mut(&node).unwrap();
@@ -556,6 +597,8 @@ impl GraphRuntime {
                     capture_triggered: false,
                 })
             };
+            self.stats.cpu_prepare_us += t0.elapsed().as_micros() as u64;
+            self.flush_gpu_phase_stats();
             self.stats.cook_count += 1;
             self.stats.cooked_this_frame += 1;
 

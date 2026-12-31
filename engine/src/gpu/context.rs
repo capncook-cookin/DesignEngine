@@ -25,6 +25,7 @@ pub struct GpuContext {
     pub config: GpuConfig,
     pub(crate) pool: TexturePool,
     io_counters: Mutex<(u64, u64)>,
+    phase_micros: Mutex<(u64, u64)>,
     pub(crate) pipelines: crate::gpu::pipeline::PipelineCache,
     pub(crate) blit_cache: Mutex<Option<crate::gpu::pass::BlitResources>>,
     pub(crate) timer: std::cell::RefCell<Option<crate::gpu::timer::GpuTimer>>,
@@ -45,6 +46,7 @@ impl GpuContext {
             pool: TexturePool::new(config.texture_budget_bytes),
             config,
             io_counters: Mutex::new((0, 0)),
+            phase_micros: Mutex::new((0, 0)),
             pipelines: crate::gpu::pipeline::PipelineCache::new(),
             blit_cache: Mutex::new(None),
             timer: std::cell::RefCell::new(timer),
@@ -120,11 +122,30 @@ impl GpuContext {
     }
 
     pub fn wait_all(&self) {
+        let t0 = std::time::Instant::now();
         let _ = self.device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: None,
         });
+        self.add_wait_micros(t0.elapsed().as_micros() as u64);
         self.pool.collect(&self.device);
+    }
+
+    pub(crate) fn add_submit_micros(&self, us: u64) {
+        let mut c = self.phase_micros.lock().unwrap_or_else(|e| e.into_inner());
+        c.0 += us;
+    }
+
+    pub(crate) fn add_wait_micros(&self, us: u64) {
+        let mut c = self.phase_micros.lock().unwrap_or_else(|e| e.into_inner());
+        c.1 += us;
+    }
+
+    pub fn take_phase_micros(&self) -> (u64, u64) {
+        let mut c = self.phase_micros.lock().unwrap_or_else(|e| e.into_inner());
+        let out = *c;
+        *c = (0, 0);
+        out
     }
 
     pub(crate) fn add_upload_bytes(&self, n: u64) {
