@@ -1,4 +1,9 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use crate::error::GpuError;
+use crate::gpu::pool::TexturePool;
+use crate::gpu::readback;
+use crate::gpu::texture::{TextureDesc, TextureHandle};
 
 #[derive(Clone, Debug)]
 pub struct GpuConfig {
@@ -14,10 +19,12 @@ impl Default for GpuConfig {
 }
 
 pub struct GpuContext {
-    pub device: Arc<wgpu::Device>,
-    pub queue: Arc<wgpu::Queue>,
+    pub(crate) device: Arc<wgpu::Device>,
+    pub(crate) queue: Arc<wgpu::Queue>,
     pub info: wgpu::AdapterInfo,
     pub config: GpuConfig,
+    pub(crate) pool: TexturePool,
+    io_counters: Mutex<(u64, u64)>,
 }
 
 impl GpuContext {
@@ -31,8 +38,40 @@ impl GpuContext {
             device,
             queue,
             info,
+            pool: TexturePool::new(config.texture_budget_bytes),
             config,
+            io_counters: Mutex::new((0, 0)),
         }
+    }
+
+    pub fn new_headless() -> Result<Self, GpuError> {
+        Self::new_headless_with_config(GpuConfig::default())
+    }
+
+    pub fn new_headless_with_config(config: GpuConfig) -> Result<Self, GpuError> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .map_err(|_| GpuError::NoAdapter)?;
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("design-engine device"),
+            ..Default::default()
+        }))
+        .map_err(|e| GpuError::Other(format!("request device failed: {e}")))?;
+        let info = adapter.get_info();
+        Ok(Self::from_device(
+            Arc::new(device),
+            Arc::new(queue),
+            info,
+            config,
+        ))
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -43,11 +82,81 @@ impl GpuContext {
         &self.queue
     }
 
+    pub fn device_arc(&self) -> Arc<wgpu::Device> {
+        self.device.clone()
+    }
+
+    pub fn queue_arc(&self) -> Arc<wgpu::Queue> {
+        self.queue.clone()
+    }
+
     pub fn info(&self) -> &wgpu::AdapterInfo {
         &self.info
     }
 
     pub fn config(&self) -> &GpuConfig {
         &self.config
+    }
+
+    pub fn pool(&self) -> &TexturePool {
+        &self.pool
+    }
+
+    pub fn bytes_used(&self) -> u64 {
+        self.pool.used_bytes()
+    }
+
+    pub fn poll(&self) {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
+    pub fn wait_all(&self) {
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        self.pool.collect(&self.device);
+    }
+
+    pub(crate) fn add_upload_bytes(&self, n: u64) {
+        let mut c = self.io_counters.lock().unwrap_or_else(|e| e.into_inner());
+        c.0 += n;
+    }
+
+    pub(crate) fn add_readback_bytes(&self, n: u64) {
+        let mut c = self.io_counters.lock().unwrap_or_else(|e| e.into_inner());
+        c.1 += n;
+    }
+
+    pub fn upload_rgba8(&self, desc: TextureDesc, data: &[u8]) -> Result<TextureHandle, GpuError> {
+        readback::upload_bytes(self, desc, data, 4)
+    }
+
+    pub fn upload_r8(&self, desc: TextureDesc, data: &[u8]) -> Result<TextureHandle, GpuError> {
+        readback::upload_bytes(self, desc, data, 1)
+    }
+
+    pub fn readback_rgba8(&self, handle: &TextureHandle) -> Result<Vec<u8>, GpuError> {
+        readback::readback_bytes(self, handle, 4)
+    }
+
+    pub fn readback_r8(&self, handle: &TextureHandle) -> Result<Vec<u8>, GpuError> {
+        readback::readback_bytes(self, handle, 1)
+    }
+
+    pub fn take_io_counters(&self) -> (u64, u64) {
+        let mut c = self.io_counters.lock().unwrap_or_else(|e| e.into_inner());
+        let out = *c;
+        *c = (0, 0);
+        out
+    }
+}
+
+impl std::fmt::Debug for GpuContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuContext")
+            .field("info", &self.info)
+            .field("config", &self.config)
+            .finish()
     }
 }
