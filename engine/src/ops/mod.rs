@@ -5,6 +5,7 @@ pub mod color;
 pub mod composite;
 pub mod feedback;
 pub mod image;
+pub mod matte;
 pub mod output;
 pub mod resize;
 pub mod transform;
@@ -28,6 +29,7 @@ pub fn register_core_ops(registry: &mut NodeRegistry) -> Result<(), GraphError> 
     registry.register(output::spec())?;
     registry.register(capture::spec())?;
     registry.register(camera::spec())?;
+    registry.register(matte::spec())?;
     Ok(())
 }
 

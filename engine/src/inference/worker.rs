@@ -16,6 +16,7 @@ struct WorkerState {
     pending: Option<PendingJob>,
     result: Option<Result<(u64, MaskOutput), InferenceError>>,
     dropped_jobs: u64,
+    failed_id: Option<u64>,
     stop: bool,
 }
 
@@ -31,6 +32,7 @@ impl InferenceWorker {
                 pending: None,
                 result: None,
                 dropped_jobs: 0,
+                failed_id: None,
                 stop: false,
             }),
             Condvar::new(),
@@ -54,12 +56,14 @@ impl InferenceWorker {
                     backend.infer(&job.input, job.width, job.height)
                 }))
                 .unwrap_or_else(|_| Err(InferenceError::Run("inference backend panicked".into())));
-                let res = match inferred {
-                    Ok(mask) => Ok((job.id, mask)),
-                    Err(e) => Err(e),
-                };
                 let mut st = thread_shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                st.result = Some(res);
+                match inferred {
+                    Ok(mask) => st.result = Some(Ok((job.id, mask))),
+                    Err(e) => {
+                        st.failed_id = Some(job.id);
+                        st.result = Some(Err(e));
+                    }
+                }
             }
         });
 
@@ -100,6 +104,15 @@ impl InferenceWorker {
     pub fn try_recv(&self) -> Option<Result<(u64, MaskOutput), InferenceError>> {
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.result.take()
+    }
+
+    pub fn take_failed_id(&self) -> Option<u64> {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .failed_id
+            .take()
     }
 
     pub fn dropped_jobs(&self) -> u64 {

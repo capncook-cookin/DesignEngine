@@ -3,13 +3,13 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Default, Debug)]
-pub struct PairingState<T> {
+pub struct PairingState<T, C = T> {
     in_flight: Option<(u64, T)>,
     pending: Option<(u64, T)>,
-    completed: Option<(u64, T)>,
+    completed: Option<(u64, C)>,
 }
 
-impl<T> PairingState<T> {
+impl<T, C> PairingState<T, C> {
     pub fn new() -> Self {
         Self {
             in_flight: None,
@@ -38,7 +38,7 @@ impl<T> PairingState<T> {
         self.in_flight_id()
     }
 
-    pub fn complete(&mut self, id: u64, matched: T) -> bool {
+    pub fn complete(&mut self, id: u64, matched: C) -> bool {
         if self.in_flight.as_ref().is_some_and(|(k, _)| *k == id) {
             self.in_flight = None;
             self.completed = Some((id, matched));
@@ -48,8 +48,16 @@ impl<T> PairingState<T> {
         }
     }
 
-    pub fn completed(&self) -> Option<(u64, &T)> {
+    pub fn completed(&self) -> Option<(u64, &C)> {
         self.completed.as_ref().map(|(k, v)| (*k, v))
+    }
+
+    pub fn in_flight_value(&self) -> Option<&T> {
+        self.in_flight.as_ref().map(|(_, v)| v)
+    }
+
+    pub fn abort_in_flight(&mut self) {
+        self.in_flight = None;
     }
 
     pub fn in_flight_id(&self) -> Option<u64> {
