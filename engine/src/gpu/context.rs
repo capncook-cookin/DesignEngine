@@ -25,6 +25,9 @@ pub struct GpuContext {
     pub config: GpuConfig,
     pub(crate) pool: TexturePool,
     io_counters: Mutex<(u64, u64)>,
+    pub(crate) pipelines: crate::gpu::pipeline::PipelineCache,
+    pub(crate) blit_cache: Mutex<Option<crate::gpu::pass::BlitResources>>,
+    pub(crate) timer: std::cell::RefCell<Option<crate::gpu::timer::GpuTimer>>,
 }
 
 impl GpuContext {
@@ -34,6 +37,7 @@ impl GpuContext {
         info: wgpu::AdapterInfo,
         config: GpuConfig,
     ) -> Self {
+        let timer = crate::gpu::timer::GpuTimer::new(&device, &queue);
         Self {
             device,
             queue,
@@ -41,6 +45,9 @@ impl GpuContext {
             pool: TexturePool::new(config.texture_budget_bytes),
             config,
             io_counters: Mutex::new((0, 0)),
+            pipelines: crate::gpu::pipeline::PipelineCache::new(),
+            blit_cache: Mutex::new(None),
+            timer: std::cell::RefCell::new(timer),
         }
     }
 
@@ -60,8 +67,10 @@ impl GpuContext {
         }))
         .map_err(|_| GpuError::NoAdapter)?;
 
+        let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("design-engine device"),
+            required_features: features,
             ..Default::default()
         }))
         .map_err(|e| GpuError::Other(format!("request device failed: {e}")))?;
