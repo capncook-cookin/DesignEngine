@@ -176,7 +176,6 @@ impl TexturePool {
             format: desc.format,
             usage: desc.usage,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         });
 
         let id = {

@@ -86,9 +86,7 @@ pub(crate) fn upload_bytes(
     let t_submit = std::time::Instant::now();
     let sub = gpu.queue.submit([encoder.finish()]);
     gpu.add_submit_micros(t_submit.elapsed().as_micros() as u64);
-    if let Some(idx) = sub {
-        handle.mark_submission(idx);
-    }
+    handle.mark_submission(sub);
     gpu.add_upload_bytes(data.len() as u64);
     Ok(handle)
 }
@@ -151,9 +149,7 @@ pub(crate) fn readback_bytes(
     let t_submit = std::time::Instant::now();
     let sub = gpu.queue.submit([encoder.finish()]);
     gpu.add_submit_micros(t_submit.elapsed().as_micros() as u64);
-    if let Some(idx) = &sub {
-        handle.mark_submission(idx.clone());
-    }
+    handle.mark_submission(sub.clone());
 
     let (tx, rx) = std::sync::mpsc::channel();
     staging
@@ -163,7 +159,7 @@ pub(crate) fn readback_bytes(
         });
     let t_wait = std::time::Instant::now();
     let _ = gpu.device.poll(wgpu::PollType::Wait {
-        submission_index: sub,
+        submission_index: Some(sub),
         timeout: None,
     });
     gpu.add_wait_micros(t_wait.elapsed().as_micros() as u64);

@@ -280,12 +280,10 @@ impl GpuContext {
         let t0 = std::time::Instant::now();
         let sub = self.queue.submit([encoder.finish()]);
         self.add_submit_micros(t0.elapsed().as_micros() as u64);
-        if let Some(idx) = &sub {
-            for t in textures {
-                t.mark_submission(idx.clone());
-            }
+        for t in textures {
+            t.mark_submission(sub.clone());
         }
-        sub
+        Some(sub)
     }
 
     pub fn blit(

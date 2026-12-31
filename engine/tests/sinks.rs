@@ -123,7 +123,6 @@ fn present_target(gpu: &GpuContext, w: u32, h: u32) -> (TextureHandle, wgpu::Tex
         format: desc.format,
         usage: desc.usage,
         view_formats: &[],
-        texture_binding_view_dimension: None,
     });
     (TextureHandle::new(tex, desc, OwnerTag::Viewer, None), wgpu::TextureFormat::Rgba8UnormSrgb)
 }
