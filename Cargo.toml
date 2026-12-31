@@ -15,3 +15,4 @@ pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "directml"] }

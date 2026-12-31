@@ -13,3 +13,4 @@ pollster.workspace = true
 bytemuck.workspace = true
 image.workspace = true
 nokhwa.workspace = true
+ort.workspace = true
