@@ -189,7 +189,7 @@ fn set_same_value_keeps_version() {
   - `GraphRuntime::reset_node(&mut self, node: NodeId)` — resets that node, clears its cache, and resets all downstream nodes (clears their cache/state; safe for stateless nodes)
   - `GraphRuntime::node_error(&self, node: NodeId) -> Option<String>`
   - `GraphRuntime::stats(&self) -> &FrameStats`
-  - `engine/src/profile/mod.rs`: `pub struct FrameStats` with fields `frame_id`, `cpu_prepare_us`, `cpu_submit_us`, `cpu_wait_us`, `gpu_execution_us: Option<u64>`, `cook_count`, `cooked_this_frame`, `texture_bytes`, `upload_bytes`, `readback_bytes`, `inference_latency_frames: Option<u64>`, `dropped_frames`, `last_frame_id` (derive Default, Clone, Debug, Serialize).
+  - `engine/src/profile/mod.rs`: `pub struct FrameStats` with fields `frame_id`, `cpu_prepare_us`, `cpu_submit_us`, `cpu_wait_us`, `gpu_execution_us: Option<u64>`, `cook_count`, `cooked_this_frame`, `texture_bytes`, `cached_texture_bytes`, `upload_bytes`, `readback_bytes`, `inference_latency_frames: Option<u64>`, `dropped_frames`, `last_frame_id` (derive Default, Clone, Debug, Serialize).
 
 - [ ] **Step 1: Write failing tests** in `engine/tests/runtime.rs`:
   - lazy pull: chain A→B→C and isolated D; request C → only A,B,C cooked (`cooked_this_frame == 3`).
@@ -200,12 +200,13 @@ fn set_same_value_keeps_version() {
   - error propagation: node returns `CookError::NotReady` → downstream gets `CookError::Upstream { node: A, .. }`, `node_error(A)` set; fixing param clears on next cook.
   - cycle rejected at `sync` (document built with cycle) with `GraphError::Cycle`.
   - `reset_node` calls fake node `reset()` (`reset_count` incremented) and clears cache.
+  - cache eviction: frame 1 requests C (A,B,C cooked); frame 2 `begin_frame`, request only D; frame 3 `begin_frame` → A,B,C cached outputs/keys dropped (requests to C recook A,B,C, `cooked_this_frame == 3`), D keeps its cache if requested.
   - sink: fake sink node with one input is cooked via `request_sink`, input pulled.
   - `trigger_capture` + sink cook sets `capture_triggered == true` once and clears.
 
 - [ ] **Step 2: Run `cargo test -p design_engine --test runtime` — expect FAIL.**
 
-- [ ] **Step 3: Implement** pull recursion, `CookKey { param_version, input_versions: Vec<u64>, topology_generation, time_key: Option<u64> }`, output version = hash of `(node id, output port index, CookKey)` via `DefaultHasher` (stable within run; serialized nowhere), error cache per `CookKey`, single-threaded deterministic port order. `sync` preserves node runtime when `(NodeId, kind, kind_version)` unchanged; replaced node is new + reset. Stats reset per frame via `begin_frame(frame)` or update on first request for a new `frame_id`; expose `cooked_this_frame` counting cooks in current frame.
+- [ ] **Step 3: Implement** pull recursion, `CookKey { param_version, input_versions: Vec<u64>, topology_generation, time_key: Option<u64> }` where `time_key = if time_dependent { Some(frame.frame_id) } else { None }`, output version = hash of `(node id, output port index, CookKey)` via `DefaultHasher` (stable within run; serialized nowhere; changes only when the node actually cooks, cache hit keeps it), error cache per `CookKey`, single-threaded deterministic port order. `sync` preserves node runtime when `(NodeId, kind, kind_version)` unchanged; replaced node is new + reset. Stats reset per frame via `begin_frame(frame)` or update on first request for a new `frame_id`; expose `cooked_this_frame` counting cooks in current frame. In `begin_frame`, drop cached output values, error cache, and `last_cook_key` of every node not requested in the frame that just ended (keep stateful internal state); track requested-this-frame flags; update `cached_texture_bytes` when output values are cached/dropped.
 
 - [ ] **Step 4: Run test — expect PASS; run full `cargo test -p design_engine`.**
 
@@ -213,7 +214,7 @@ fn set_same_value_keeps_version() {
 
 ---
 
-### Task 5: Frame pairing ring and clock rules
+### Task 5: Frame pairing slots and clock rules
 
 **Files:**
 - Create: `engine/src/graph/pairing.rs`
@@ -222,15 +223,20 @@ fn set_same_value_keeps_version() {
 
 **Interfaces:**
 - Produces:
-  - `pub struct SourceRing<T> { ... }` with `new(capacity: usize) -> Self` (capacity >= 2), `insert(&mut self, source_frame_id: u64, value: T)` (drops oldest beyond capacity), `get(&self, id: u64) -> Option<&T>`, `newest_id(&self) -> Option<u64>`, `remove_before(&mut self, min_id: u64)`, `len(&self) -> usize`, `clear(&mut self)`.
-  - `pub const DEFAULT_RING_CAPACITY: usize = 3; pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_millis(500);`
+  - `pub struct PairingState<T> { in_flight: Option<(u64, T)>, pending: Option<(u64, T)>, completed: Option<(u64, T)> }` with:
+    - `new() -> Self`
+    - `offer(&mut self, id: u64, value: T) -> bool` — stores as `pending` when `id` differs from the `in_flight` id, the `pending` id, and the `completed` id; replaces an older pending (drops its value); returns whether stored.
+    - `begin_job(&mut self) -> Option<u64>` — if `in_flight` is empty and `pending` is Some, moves `pending` to `in_flight`; returns the `in_flight` id.
+    - `complete(&mut self, id: u64, matched: T) -> bool` — if `in_flight` id matches, clears `in_flight`, stores `completed`, returns true; otherwise false (stale, caller drops).
+    - `completed(&self) -> Option<(u64, &T)>`, `in_flight_id(&self) -> Option<u64>`, `pending_id(&self) -> Option<u64>`, `pinned_len(&self) -> usize` (≤ 2), `clear(&mut self)`.
+  - `pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_millis(500);`
   - `pub struct StallDetector { timeout: Duration, last_frame_at: Option<Instant> }` with `observe(&mut self, now: Instant) -> bool` (true when previous frame observed and gap > timeout), `reset()`.
 
-- [ ] **Step 1: Write failing tests**: insert 5 into capacity-3 ring keeps ids 3,4,5; `get(2)` None; `remove_before(4)` keeps only 5; stall detector triggers after >500ms gap, not before, resets on observe; first observe never stalls.
+- [ ] **Step 1: Write failing tests**: offer id 1 → pending; `begin_job` → in_flight 1; offer 2,3 while in-flight → pending is 3 (2 dropped), `pinned_len() == 2`; complete(1, t) → completed 1, in_flight empty; next `begin_job` → in_flight 3; complete(2, t) false (stale); 20 newer offers while in-flight does not evict in-flight (no livelock); `clear()` empties all; stall detector triggers after >500ms gap, not before, resets on observe; first observe never stalls.
 
 - [ ] **Step 2: Run test — expect FAIL.**
 
-- [ ] **Step 3: Implement** `pairing.rs` with `VecDeque<(u64, T)>`; keep ascending ids.
+- [ ] **Step 3: Implement** `pairing.rs` per interface (plain `Option` slots, no age-based eviction).
 
 - [ ] **Step 4: Run test — expect PASS.**
 
@@ -323,9 +329,9 @@ fn set_same_value_keeps_version() {
     - `core.resize`: input `image`; output `image`; params `width: Int(1280, 1..=8192)`, `height: Int(720, 1..=8192)`.
     - `core.color`: input `image`; output `image`; params `exposure: Float(0, -4..=4)`, `gamma: Float(1, 0.1..=4)`, `contrast: Float(1, 0..=4)`, `saturation: Float(1, 0..=4)`, `tint_r/tint_g/tint_b: Float(1, 0..=4)`.
     - `core.transform`: input `image`; output `image`; params `translate_x: Float(0, -4096..=4096)`, `translate_y: Float(0, ...)`, `rotate_deg: Float(0, -360..=360)`, `scale_x: Float(1, 0.01..=16)`, `scale_y: Float(1, ...)`, `width: Int(0, 0..=8192)` (0 = input width), `height: Int(0, ...)`; output size resolved per cook.
-    - `core.blur`: input `image`; output `image`; params `radius: Float(4, 0..=32)`. Two-pass separable Gaussian using two transient textures; `radius == 0` passes input through.
+    - `core.blur`: input `image`; output `image`; params `radius: Float(4, 0..=32)`. Two-pass separable Gaussian using two transient textures; `radius == 0` passes input through; premultiply RGB by alpha before filtering and unpremultiply after (straight-alpha foregrounds must not halo).
     - `core.composite`: inputs `foreground`, `background`; output `image`; straight-alpha over in linear light `out = fg * a + bg * (1 - a)`; size mismatch → `CookError`; if both inputs have `Some(source_frame_id)` and differ → `CookError`; output `source_frame_id` = foreground's or background's when only one is tagged.
-    - `core.feedback`: input `image`; output `image`; param `reset: Bool(false)`; first cook after reset outputs input and stores it; subsequent cooks output previous stored texture then store current input; resolution change resets state. Bounded to one frame texture.
+    - `core.feedback`: input `image`; output `image`; param `reset: Bool(false)`; first cook after reset outputs input and stores it; subsequent cooks output previous stored texture then store current input; resolution change resets state. Bounded to one frame texture. Output `source_frame_id = None`.
   - Every texture op preserves `source_frame_id` from its primary input. Bypass behavior implemented in runtime: if `NodeDoc.bypass`, runtime returns first connected input of matching type (for `core.composite` foreground first) without cooking; no input → pass-through error.
 
 - [ ] **Step 1: Write failing tests** in `engine/tests/ops_2d.rs`:
@@ -333,7 +339,7 @@ fn set_same_value_keeps_version() {
   - `resize_outputs_requested_size_and_source_frame_id`: camera-tagged fake producer TextureRef (via test node) → resize → size matches params, `source_frame_id` preserved.
   - `color_identity_unchanged`: default params → output pixels equal input ±1.
   - `composite_over`: fg=(1,0,0,0.5), bg=(0,0,1,1) → linear result approx `(0.5,0,0.5,1)` in sRGB decode/encode tolerance ±3; mismatched sizes → cook error.
-  - `feedback_holds_previous_frame`: feed red frame then blue frame → outputs red then blue; resolution change resets; param `reset` clears.
+  - `feedback_holds_previous_frame`: feed red frame then blue frame → outputs red then blue; resolution change resets; param `reset` clears; output `source_frame_id` is `None`.
   - `bypass_passes_first_input`: chain A→B(bypass=true)→C; request C cooks A and C, not B.
 
 - [ ] **Step 2: Run `cargo test -p design_engine --test ops_2d` — expect FAIL.**
@@ -443,24 +449,26 @@ fn set_same_value_keeps_version() {
 **Interfaces:**
 - Consumes: Task 5 ring/stall, Task 6–7 GPU, Task 8 ops, Task 11 worker, Task 10 camera tags.
 - Produces:
-  - `core.matte` spec: input `image`; outputs `foreground` (Rgba8UnormSrgb, straight alpha = matte), `matte` (R8Unorm), `source` (Rgba8UnormSrgb, matched source). Params: `model_path: Str("")`, `resolution: Int(256, 32..=1024)`, `decontamination: Bool(true)`, `temporal_blend: Float(0.5, 0..=1)`, `ring_capacity: Int(3, 2..=8)`.
+  - `core.matte` spec: input `image`; outputs `foreground` (Rgba8UnormSrgb, straight alpha = matte), `matte` (R8Unorm), `source` (Rgba8UnormSrgb, matched source). Params: `model_path: Str("")`, `resolution: Int(256, 32..=1024)`, `decontamination: Bool(true)`, `temporal_blend: Float(0.5, 0..=1)`. No `ring_capacity` param: pairing uses `PairingState<MatteOutputs>` (Task 5) with ≤ 2 pinned sources + last completed tuple.
   - Inference input path: downscale the source on GPU to `resolution × resolution` (render pass), read back only that model-resolution RGBA8 (≤ 1 MiB at 512; counted in `readback_bytes`), convert to linear f32 RGB for the backend. Never read back full-resolution frames for inference.
   - Test constructor `MatteNode::with_backend(Box<dyn InferenceBackend>)` so tests bypass ONNX; production factory requires non-empty `model_path` and returns backend from `load_ort_backend` (missing model → `CookError`).
-  - `MatteOutputs { source: TextureRef, matte: TextureRef, foreground: TextureRef }` internal tuple cached per `source_frame_id` in `SourceRing<MatteOutputs>`.
-  - Cook behavior per spec §6:
-    - read input `Value::Texture`; if input id differs from newest submitted/completed, retain source in ring (clone `TextureRef`, bounded) and submit inference job on source downscaled to `resolution` as RGB f32 (linear? use sRGB-decoded f32 0..1; document in code);
-    - poll worker `try_recv`: on Ok((id, mask)) if ring has source id → render matte (upscale mask to source size, optional edge refine blur), render foreground via decontamination shader (estimate foreground color from source around matte edge: for pixels with 0 < a < 1, unpremultiply/estimate using blurred matte color ratio; simple bounded 3×3 color-guided refine in shader; when `decontamination=false`, copy source + alpha); store tuple with `source_frame_id = id`; on stale id drop; on error store last error to return when no tuple? Return error only if no completed tuple; keep last tuple presentation;
-    - output the newest completed tuple (hold when newest source has no result), all three tagged same id; if none yet → `CookError::NotReady`;
+  - `MatteOutputs { source: TextureRef, matte: TextureRef, foreground: TextureRef }` internal tuple stored in `PairingState<MatteOutputs>` (`completed` slot), pinned with `source_frame_id`.
+  - Cook behavior per spec §6 (pinned slots, no age-based eviction):
+    - poll worker `try_recv`: on Ok((id, mask)) call `pairing.complete(id, tuple)`: only when `id == in_flight` id build the tuple from the pinned in-flight source (upscale mask to source size, optional edge refine blur; foreground via decontamination shader: estimate foreground color from source around matte edge, simple bounded 3×3 color-guided refine; when `decontamination=false`, copy source + alpha); else drop stale result. On no completed tuple yet, remember the last error and return it; once a tuple exists keep presenting it;
+    - read input `Value::Texture` and `pairing.offer(id, source.clone())` (newer source replaces `pending` only; in-flight source is never evicted);
+    - if `pairing.begin_job()` returns Some(job_id), downscale the pinned source to `resolution` (GPU render pass + readback of only model-resolution RGBA8, ≤ 1 MiB at 512, counted in `readback_bytes`), convert to RGB f32 0..1, submit one tagged inference job (never blocks the cook, at most one in flight);
+    - emit `pairing.completed()` (hold when a newer source is pending/in-flight), all three outputs tagged with the completed source_frame_id; if none yet → `CookError::NotReady`;
     - reset on source identity change (`param_version`? camera device param change detected via source node? `core.camera` reset propagates: runtime resets downstream stateful nodes when an upstream node resets or input resolution/format changes — implement: `MatteNode` checks input texture size vs last, and runtime on `reset_node` of upstream marks dependent nodes? Simplify: `GraphRuntime::reset_node` also resets downstream stateful nodes; camera reset calls it; source id discontinuity > 1 gap triggers ring trim but NOT reset automatically? Spec: stall detector > 500ms resets; matte tracks `Instant` of last input id change and uses StallDetector; source identity change resets via runtime propagation; resolution/format change detected in cook → clear ring/state).
   - Shader tests verify no color fringe: synthetic 64×64 source: left half red, right half blue, matte alpha 1 on left with soft edge; decontaminated foreground edge pixels' RGB distance to pure red < source edge distance to pure red (assert); `decontamination=false` preserves blue fringe.
 
 - [ ] **Step 1: Write failing tests** in `engine/tests/matte.rs` with fake backend returning a deterministic mask (e.g. full 1.0 except right column):
   - `not_ready_before_first_result`: backend blocks/no result → cook returns `CookError::NotReady`.
   - `paired_outputs_share_frame_id`: feed frames 1,2; backend responds for 1 → outputs frame 1; feed new frame 3 while result for 2 pending → still outputs frame 1 (hold) or 2; assert never outputs source 3 with matte 1; all three outputs share id.
-  - `stale_result_dropped`: result for id 1 arrives after ring evicted 1 → dropped, ring unchanged.
-  - `resolution_change_resets`: change input texture size → ring/state cleared, `NotReady` until new result.
+  - `stale_result_dropped`: result with an id that is not the current in-flight id → dropped, `completed` unchanged.
+  - `slow_inference_no_livelock`: backend holds the result for source 1 while 10 newer source frames arrive (each downscaled/offered); then result 1 arrives → completes tuple with pinned source 1 (never source 11), outputs switch to tuple 1; next job runs on latest pending source; `pairing.pinned_len() <= 2` throughout.
+  - `resolution_change_resets`: change input texture size → pairing/state cleared, `NotReady` until new result.
   - `decontamination_reduces_edge_fringe` and `decontamination_off_keeps_source_color`.
-  - `temporal_blend_bounded`: `temporal_blend` 0 and 1 produce expected matte values on synthetic mask sequence; no unbounded history (ring len <= capacity).
+  - `temporal_blend_bounded`: `temporal_blend` 0 and 1 produce expected matte values on synthetic mask sequence; no unbounded history (pinned sources ≤ 2, one completed tuple).
   - `inference_input_readback_is_model_resolution`: 1920×1080 input with `resolution = 256` increments `readback_bytes` by `256 * 256 * 4`, not a full-frame readback.
 
 - [ ] **Step 2: Run `cargo test -p design_engine --test matte` — expect FAIL.**
@@ -483,7 +491,7 @@ fn set_same_value_keeps_version() {
 **Interfaces:**
 - Consumes: Task 4 skeleton, Task 7 timer, Task 6 IO counters.
 - Produces:
-  - `GraphRuntime::begin_frame(&mut self, frame: &FrameContext)` resets per-frame stats (`cooked_this_frame = 0`, `upload_bytes/readback_bytes` from GPU counters, `dropped_frames` from worker/camera), sets `last_frame_id`, measures `cpu_prepare_us`/`cpu_submit_us` around cook+submit phases, `cpu_wait_us` around explicit waits (`wait_all`/readback).
+  - `GraphRuntime::begin_frame(&mut self, frame: &FrameContext)` resets per-frame stats (`cooked_this_frame = 0`, `upload_bytes/readback_bytes` from GPU counters, `dropped_frames` from worker/camera), sets `last_frame_id`, evicts caches per §5.3 and updates `cached_texture_bytes`, measures `cpu_prepare_us`/`cpu_submit_us` around cook+submit phases, `cpu_wait_us` around explicit waits (`wait_all`/readback).
   - `FrameStats::to_json_line(&self) -> String` (serde_json).
   - `ProfileRecorder` optional: `record(&FrameStats)`, `summary()` p50/p95 for cpu/gpu/total over collected frames (for bench/headless).
 
@@ -617,7 +625,7 @@ fn set_same_value_keeps_version() {
 **Interfaces:**
 - Consumes: Task 4–13; use `GpuContext::new_headless`, `GraphRuntime`, fake camera frame source (deterministic 1080p RGBA frames) to avoid camera hardware dependency.
 - Produces:
-  - Four criterion benches matching spec workloads: (1) 1080p synthetic source → 10 image ops → output; (2) source → 512px fake inference (fixed latency) matte → 25 repeated paired frames (steady state with the bounded ring capacity ≤ 8) → composite; (3) two sources → two inference workers → two outputs; (4) editor runtime with viewer vs perform-mode style sink (no UI).
+  - Four criterion benches matching spec workloads: (1) 1080p synthetic source → 10 image ops → output; (2) source → 512px fake inference (fixed latency) matte → 25 repeated paired frames (steady state with pinned pairing slots: ≤ 2 sources + last completed tuple) → composite; (3) two sources → two inference workers → two outputs; (4) editor runtime with viewer vs perform-mode style sink (no UI).
   - Harness prints `FrameStats` JSON lines (p50/p95 computed by `ProfileRecorder` for CPU prepare/submit/total and `texture_bytes` peak) with `--sample-size` kept small; docs specify 30-min dropped-frame run and VRAM peak measurement via `nvidia-smi`/Task Manager separately on target GPU, plus TouchDesigner comparison eligibility (≥4GB VRAM machine only).
   - No CI gate on bench timing.
 

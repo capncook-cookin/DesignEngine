@@ -98,10 +98,12 @@ Each runtime node tracks:
 - `input_versions: Vec<u64>` — upstream output versions for each connected input (0 if unconnected).
 - `topology_generation: u64` — bumped on any wire add/remove affecting the node.
 - `time_dependent: bool` — from kind/params (clock-driven nodes, feedback, animation).
-- `last_cook_key: Option<CookKey>` and cached output values.
+- `last_cook_key: Option<CookKey>` and cached output values with per-port `output_version: u64`.
 - `state_reset_count: u64` (diagnostics).
 
-`CookKey` = `(param_version, input_versions, topology_generation, if time_dependent { Some(frame_time_key) } else { None })`.
+`CookKey` = `(param_version, input_versions, topology_generation, if time_dependent { Some(frame_id) } else { None })`. `frame_id` is the presentation frame id (`u64`); float presentation time is never part of the key.
+
+`output_version` identifies the produced value and changes only when the node actually cooks successfully (e.g. hash of `(node_id, port_index, CookKey)`); a cache hit keeps the version, so downstream keys stay stable. `input_versions` are read after requesting the connected inputs, so a downstream node always keys on the versions its upstream nodes actually produced this cook.
 
 Cook algorithm (`GraphRuntime::request_output(node, port, frame_ctx)`):
 
@@ -110,6 +112,7 @@ Cook algorithm (`GraphRuntime::request_output(node, port, frame_ctx)`):
 3. If `last_cook_key` equals current key and cached output exists, return cached output without cooking.
 4. Otherwise call `node.cook(&mut NodeCookCtx)` once; store outputs and key.
 5. Errors are cached for the current key (so downstream does not retry the same failing cook within a frame) and clear when inputs/params change or next time-dependent frame.
+6. Output cache eviction: at `begin_frame`, any node that was not requested during the frame that just ended has its cached output `Value`s, error cache, and `last_cook_key` dropped (its `TextureHandle`s release to the pool; internal stateful state such as feedback/matte slots is kept). Bounded cache lifetime: unviewed branches never pin VRAM across frames, and requesting them again recooks. `FrameStats::cached_texture_bytes` reports bytes held by runtime output caches.
 
 Sink nodes (`core.output`, `core.capture`) have input ports only; the host requests them via `GraphRuntime::request_sink(node_id, &mut SinkCtx, frame_ctx)`. `request_sink` pulls the sink's inputs exactly as above, then runs the sink action (present to viewer/Perform target, or capture). `core.capture` is armed by an explicit host call `GraphRuntime::trigger_capture(node_id)` (editor button or CLI); the next sink cook consumes the pending trigger, does one readback + PNG write, and clears it. No polling params for triggers.
 
@@ -139,15 +142,20 @@ Three independent clocks:
 
 `FrameContext` carries presentation frame id/time; producers attach their own IDs. Compositing must pair the same `source_frame_id` between source image and matte.
 
-`core.camera` output is the newest captured frame (latest-wins bounded queue from the capture thread); it carries `source_frame_id`. `core.matte` owns the bounded source ring (capacity 3, configurable) and the inference pairing:
+`core.camera` output is the newest captured frame (latest-wins bounded queue from the capture thread); it carries `source_frame_id`. `core.matte` owns the inference pairing with **pinned slots, not age-based eviction**, so slow inference can never livelock:
 
-- on cook, if the newest input `source_frame_id` has no job/result, it stores the source texture in its ring and submits one tagged inference job (queue depth 1, latest pending wins; never blocks the cook);
-- when a tagged result for `source_frame_id = N` arrives, the node pairs it with buffered source `N` and stores a completed tuple `(source N, matte N, foreground N)` in the ring;
-- `core.matte` outputs `foreground`, `matte`, and `source`, all tagged with the same matched `source_frame_id`;
-- if the newest source frame has no result yet, the node emits the last completed tuple (hold), so a new source is never combined with an old matte;
-- before any tuple exists, the node returns `CookError::NotReady`; the output sink holds the previously presented frame (black on cold start) and shows status;
-- stale results (source id no longer in ring) are dropped;
-- reset temporal state/ring when the input source identity changes, resolution/format changes, capture stalls (> 500 ms without a frame, configurable), or foreground is absent.
+- `in_flight: Option<(source_frame_id, TextureRef)>` — source pinned for the single running inference job; released only when that job's result arrives or on reset.
+- `pending: Option<(source_frame_id, TextureRef)>` — newest source waiting for the next job; replaced by a newer source on each cook.
+- `completed: Option<MatteOutputs>` — last completed matched tuple `(source N, matte N, foreground N)`.
+
+Cook sequence:
+
+1. Drain worker results (`try_recv`). A result whose id matches `in_flight` builds a tuple from the pinned source (matte upscale/refine, decontamination), stores `completed`, clears `in_flight`. Any other id is stale and dropped.
+2. Read the input texture with id N. If N differs from the `in_flight` and `pending` ids, store it as `pending` (replacing an older pending, dropping its handle).
+3. If `in_flight` is empty and `pending` is Some, move `pending` to `in_flight` and submit one tagged inference job (queue depth 1, at most one job in flight, never blocks the cook).
+4. Emit `completed` (hold) with `foreground`, `matte`, and `source` all tagged with the same matched `source_frame_id`; if none exists yet, return `CookError::NotReady` (the sink holds the previously presented frame, black on cold start, and shows status).
+
+Pinned sources are ≤ 2 plus the completed tuple, independent of inference latency and camera frame rate: a result arriving after any number of newer frames still pairs with its own pinned source, so latency cannot starve the node. A completed tuple is only ever built from the source with the same id, so a new source is never combined with an old matte; superseded camera frames simply never reach matte. Reset temporal state and clear all slots when input source identity changes, resolution/format changes, capture stalls (> 500 ms without a frame, configurable), or the camera reports foreground loss.
 
 Consumers that must stay paired (composite) use `core.matte`'s `source` output alongside `foreground`/`matte`, so pairing is guaranteed by graph wiring; any node that detects mismatched `source_frame_id` across paired inputs returns a cook error. Latency (`inference_latency_frames`, dropped frames) is recorded per frame.
 
@@ -207,7 +215,7 @@ struct PooledTexture {
 - Pool keys free textures by `(size, format, usage)`; allocation reuses only completed textures.
 - Every queue submission returns a `SubmissionIndex`; textures written/read by that submission record it.
 - A texture is not reused while its `last_submission` may still be in flight. Pool checks completion cheaply (maintain/poll) and keeps a pending-reclaim list. If pool is empty, allocate a new texture up to budget; only when budget is hit does it wait on the oldest submission, else returns `GpuError::BudgetExceeded`.
-- Explicit `TextureHandle::bytes()` and per-node `bytes()` feed accounting; `texture_bytes`, `upload_bytes`, `readback_bytes` are reported per frame.
+- Explicit `TextureHandle::bytes()` and per-node `bytes()` feed accounting; `texture_bytes`, `cached_texture_bytes`, `upload_bytes`, `readback_bytes` are reported per frame. Node output caches are evicted per §5.3 so cache bytes stay bounded.
 - Default texture budget for the 2D profile: 512 MiB (`GpuConfig::texture_budget_bytes`), configurable via CLI/config; exceeding returns an error surfaced in editor/CLI rather than OOM.
 - No hidden CPU fallback in production paths. Tests may use any adapter for logic, never as GPU performance evidence.
 
@@ -224,14 +232,14 @@ Shader files watched/polled; on change, affected pipelines recompile. Compile fa
 | Kind | Inputs | Outputs | Notes |
 |---|---|---|---|
 | `core.image` | — | Texture | Load still image from param path; reloads on path change; state resets. |
-| `core.camera` | — | Texture, Tracks? | Capture thread, bounded frames; `source_frame_id` tag. Tracks output only if tracking backend exists in v0; otherwise no Tracks port on this node until implemented (no stub port). |
+| `core.camera` | — | Texture | Capture thread, bounded frames; `source_frame_id` tag. No Tracks port in v0 (no stub port). |
 | `core.resize` | Texture | Texture | Scale/fit/crop; output format/size explicit. |
 | `core.color` | Texture | Texture | Exposure/gamma/contrast/saturation/tint. |
 | `core.matte` | `image` Texture | `foreground` Texture (sRGB color + straight alpha = matte), `matte` Texture (R8), `source` Texture (matched source) | Inference at configured resolution; edge refine + color decontamination; owns bounded source ring and pairing per §6; all three outputs share one `source_frame_id`. |
-| `core.blur` | `image` Texture | `image` Texture | Separable Gaussian; bounded taps; preserves `source_frame_id`. |
+| `core.blur` | `image` Texture | `image` Texture | Separable Gaussian; bounded taps; premultiplies RGB by alpha before filtering and unpremultiplies after so straight-alpha foregrounds do not halo; preserves `source_frame_id`. |
 | `core.transform` | `image` Texture | `image` Texture | 2D affine, sampler clamp; explicit output size; preserves `source_frame_id`. |
 | `core.composite` | `foreground` Texture, `background` Texture | `image` Texture | Straight-alpha over in linear light: `out = fg * a + bg * (1 - a)`; foreground/background must have equal dimensions (use resize/transform first, else cook error); output is sRGB-encoded RGBA (opaque if background opaque); both inputs must carry the same `source_frame_id` or be `None`. |
-| `core.feedback` | `image` Texture | `image` Texture | Explicit 1-frame state, bounded resolution, reset input/param; no hidden cycles. |
+| `core.feedback` | `image` Texture | `image` Texture | Explicit 1-frame state, bounded resolution, reset input/param; no hidden cycles; output `source_frame_id = None` (a new frame, never paired with a source). |
 | `core.output` | `image` Texture | — | Sink; host calls `request_sink`; viewer/Perform Mode supplies the presentation target. |
 | `core.capture` | `image` Texture | — | Sink; host calls `trigger_capture` then `request_sink`; one explicit readback + PNG write. |
 
@@ -287,7 +295,7 @@ Per presentation frame `FrameStats`:
 - `cpu_prepare_us`, `cpu_submit_us`, `cpu_wait_us` (kept separate),
 - `gpu_execution_us` from timestamp queries when `TIMESTAMP_QUERY` is available (else `None`, never approximated from CPU submit time),
 - `cook_count`, `cooked_this_frame`, `last_frame_id`,
-- `texture_bytes`, `upload_bytes`, `readback_bytes`,
+- `texture_bytes`, `cached_texture_bytes`, `upload_bytes`, `readback_bytes`,
 - `inference_latency_frames`, `dropped_frames`.
 
 Exposed in editor performance panel; headless mode can dump JSON stats per run. Allocation/copy avoidance is a review criterion on every node.
@@ -309,7 +317,7 @@ Exposed in editor performance panel; headless mode can dump JSON stats per run. 
 | Inference workspace | ≤ 512 MiB |
 | App total target | ≤ 1.25 GiB |
 
-Headroom ~768 MiB inside 2GB. Validate with real measurements before claiming the ≤2GB target. No full-HD multi-frame history; matte/history use R8 where sufficient; ring buffers 2–3 frames.
+Headroom ~768 MiB inside 2GB. These buckets exclude surface/swapchain, egui, driver, and desktop-shared VRAM, so validate with real measurements on the target 2GB GTX 950 with a display attached before claiming the ≤2GB target. No full-HD multi-frame history; matte/history use R8 where sufficient; pairing pins ≤ 2 sources plus the last completed tuple.
 
 ## 17. Implementation slices (for the plan)
 
@@ -327,4 +335,4 @@ Detailed step ordering and test-first checkpoints belong to the implementation p
 - Exact parameter keys/ranges per op (settled with op specs in the plan, within the table above).
 - Matting model choice (RVM/MODNet later; v0 adapter model-agnostic, license reviewed before any model enters repo).
 - Default ONNX execution provider after DirectML vs CUDA benchmark on target hardware.
-- Exact threshold values (stall timeout, history capacity) finalized during implementation with defaults noted above.
+- Exact threshold values (stall timeout, inference resolution) finalized during implementation with defaults noted above.
