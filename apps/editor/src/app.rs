@@ -1,24 +1,29 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use design_engine::graph::document::Document;
-use design_engine::graph::node::{FrameContext, SinkCtx};
+use design_engine::graph::node::{FrameContext, PresentTarget, SinkCtx};
 use design_engine::graph::registry::NodeRegistry;
 use design_engine::graph::runtime::GraphRuntime;
+use design_engine::graph::value::NodeId;
 use design_engine::gpu::context::{GpuConfig, GpuContext};
+use design_engine::gpu::shader::ShaderSet;
 use design_engine::ops::register_core_ops;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
-use winit::window::{Window, WindowId};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use design_engine::graph::param::ParamValue;
 
 use crate::canvas::{self, CanvasInteraction, ViewTransform};
 use crate::commands::{Command, UndoStack};
 use crate::inspector;
+use crate::perform::{HotReloadState, PerformState};
 use crate::viewer::Viewer;
 
 pub struct EditorApp {
@@ -37,6 +42,10 @@ pub struct EditorApp {
     canvas: CanvasInteraction,
     undo: UndoStack,
     path_field: String,
+    perform: PerformState,
+    reload: HotReloadState,
+    shader_set: Option<ShaderSet>,
+    start: Instant,
     pending_capture: bool,
     error_toast: Option<String>,
     frame_id: u64,
@@ -103,6 +112,10 @@ impl EditorApp {
             canvas: CanvasInteraction::default(),
             undo: UndoStack::new(),
             path_field,
+            perform: PerformState::new(),
+            reload: HotReloadState::new(),
+            shader_set: None,
+            start: Instant::now(),
             pending_capture: false,
             error_toast: None,
             frame_id: 0,
@@ -205,8 +218,25 @@ impl EditorApp {
         if let Err(e) = runtime.sync(&self.doc) {
             self.error_toast = Some(format!("graph sync failed: {e}"));
         }
+        let shader_dir = std::env::var_os("DESIGN_ENGINE_SHADERS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("..")
+                    .join("..")
+                    .join("engine")
+                    .join("shaders")
+            });
+        let shader_set = match ShaderSet::load_dir(gpu.device(), &shader_dir) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                self.error_toast = Some(format!("shader dir load failed: {e}"));
+                None
+            }
+        };
         self.runtime = runtime;
         self.viewer = viewer;
+        self.shader_set = shader_set;
         self.gpu = Some(gpu);
         self.egui_renderer = Some(egui_renderer);
         self.egui_state = Some(egui_state);
@@ -215,43 +245,101 @@ impl EditorApp {
         self.window = Some(window);
     }
 
-    fn run_engine_frame(&mut self) {
-        let output = self
-            .doc
-            .nodes
-            .iter()
-            .find(|n| n.kind == "core.output")
-            .map(|n| n.id);
-        let Some(out_id) = output else {
+    fn poll_shaders(&mut self) {
+        let now = self.start.elapsed().as_secs_f64();
+        if !self.reload.due(now) {
+            return;
+        }
+        let (Some(set), Some(gpu)) = (self.shader_set.as_mut(), self.gpu.as_ref()) else {
             return;
         };
-        let Some(viewer) = self.viewer.as_ref() else {
+        let errs: Vec<String> = set
+            .reload_changed(gpu.device())
+            .into_iter()
+            .map(|e| format!("{}: {}", e.name, e.message))
+            .collect();
+        self.reload.record(errs);
+    }
+
+    fn set_perform(&mut self, on: bool) {
+        if on == self.perform.active() {
             return;
-        };
-        let now = Instant::now();
-        let delta = now.duration_since(self.last_frame).as_secs_f64();
-        self.last_frame = now;
-        self.frame_id += 1;
-        let frame = FrameContext {
-            frame_id: self.frame_id,
-            presentation_time_sec: now.elapsed().as_secs_f64(),
-            delta_sec: delta,
-        };
-        self.runtime.begin_frame(&frame);
-        let mut sink = SinkCtx {
-            present: Some(viewer.present_target()),
-        };
-        if let Err(e) = self.runtime.request_sink(out_id, &frame, &mut sink) {
-            self.error_toast = Some(format!("cook: {e}"));
-        } else if self.pending_capture {
-            if let Err(e) = self.runtime.trigger_capture(out_id) {
-                self.error_toast = Some(format!("capture: {e}"));
+        }
+        if on {
+            self.perform.enter();
+        } else {
+            self.perform.exit();
+        }
+        if let Some(w) = self.window.as_ref() {
+            if on {
+                w.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else {
+                w.set_fullscreen(None);
             }
-            self.pending_capture = false;
         }
     }
 
+    fn render_perform(&mut self, window: &Arc<Window>) {
+        let Self {
+            surface,
+            surface_config,
+            gpu,
+            runtime,
+            doc,
+            frame_id,
+            last_frame,
+            pending_capture,
+            error_toast,
+            ..
+        } = self;
+        let (Some(surface), Some(config), Some(gpu)) = (surface.as_ref(), surface_config.as_ref(), gpu.as_ref()) else {
+            return;
+        };
+        let surface_frame = match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                surface.configure(gpu.device(), config);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+            _ => return,
+        };
+        let view_tex = surface_frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        run_engine_frame_parts(
+            runtime,
+            doc,
+            PresentTarget {
+                view: view_tex,
+                format: config.format,
+            },
+            frame_id,
+            last_frame,
+            pending_capture,
+            error_toast,
+        );
+        gpu.queue().present(surface_frame);
+        window.request_redraw();
+    }
+
     fn render(&mut self, window: &Arc<Window>) {
+        if self.perform.active() {
+            self.render_perform(window);
+            return;
+        }
+        if let Some(target) = self.viewer.as_ref().map(|v| v.present_target()) {
+            run_engine_frame_parts(
+                &mut self.runtime,
+                &self.doc,
+                target,
+                &mut self.frame_id,
+                &mut self.last_frame,
+                &mut self.pending_capture,
+                &mut self.error_toast,
+            );
+        }
         let Self {
             surface,
             surface_config,
@@ -269,6 +357,7 @@ impl EditorApp {
             error_toast,
             pending_capture,
             path_field,
+            reload,
             ..
         } = self;
         let (Some(surface), Some(config), Some(gpu)) = (surface.as_ref(), surface_config.as_ref(), gpu.as_ref()) else {
@@ -422,10 +511,18 @@ impl EditorApp {
                     if let Some(err) = error_toast.as_ref() {
                         ui.colored_label(egui::Color32::from_rgb(255, 120, 120), err);
                     }
+                    for err in reload.errors() {
+                        ui.colored_label(egui::Color32::from_rgb(255, 160, 90), err);
+                    }
                 });
 
+            let node_errors: HashMap<NodeId, String> = doc
+                .nodes
+                .iter()
+                .filter_map(|n| runtime.node_error(n.id).map(|e| (n.id, e)))
+                .collect();
             egui::CentralPanel::default().show(ui, |ui| {
-                let outcome = canvas::canvas_ui(ui, doc, registry, view, canvas);
+                let outcome = canvas::canvas_ui(ui, doc, registry, view, canvas, &node_errors);
                 if let Some(err) = outcome.error {
                     *error_toast = Some(err);
                 }
@@ -513,6 +610,47 @@ impl EditorApp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_engine_frame_parts(
+    runtime: &mut GraphRuntime,
+    doc: &Document,
+    target: PresentTarget,
+    frame_id: &mut u64,
+    last_frame: &mut Instant,
+    pending_capture: &mut bool,
+    error_toast: &mut Option<String>,
+) {
+    let output = doc
+        .nodes
+        .iter()
+        .find(|n| n.kind == "core.output")
+        .map(|n| n.id);
+    let Some(out_id) = output else {
+        return;
+    };
+    let now = Instant::now();
+    let delta = now.duration_since(*last_frame).as_secs_f64();
+    *last_frame = now;
+    *frame_id += 1;
+    let frame = FrameContext {
+        frame_id: *frame_id,
+        presentation_time_sec: now.elapsed().as_secs_f64(),
+        delta_sec: delta,
+    };
+    runtime.begin_frame(&frame);
+    let mut sink = SinkCtx {
+        present: Some(target),
+    };
+    if let Err(e) = runtime.request_sink(out_id, &frame, &mut sink) {
+        *error_toast = Some(format!("cook: {e}"));
+    } else if *pending_capture {
+        if let Err(e) = runtime.trigger_capture(out_id) {
+            *error_toast = Some(format!("capture: {e}"));
+        }
+        *pending_capture = false;
+    }
+}
+
 fn save_doc(path: &str, doc: &Document, error_toast: &mut Option<String>) {
     let p = PathBuf::from(path);
     match doc.save(&p) {
@@ -590,8 +728,22 @@ impl ApplicationHandler for EditorApp {
                     }
                 }
             }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                match event.physical_key {
+                    PhysicalKey::Code(KeyCode::F11) | PhysicalKey::Code(KeyCode::Tab)
+                        if !event.repeat =>
+                    {
+                        let on = !self.perform.active();
+                        self.set_perform(on);
+                    }
+                    PhysicalKey::Code(KeyCode::Escape) if self.perform.active() => {
+                        self.set_perform(false);
+                    }
+                    _ => {}
+                }
+            }
             WindowEvent::RedrawRequested => {
-                self.run_engine_frame();
+                self.poll_shaders();
                 self.render(&window);
             }
             _ => {}

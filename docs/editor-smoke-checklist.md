@@ -2,19 +2,38 @@
 
 Run: `cargo run -p editor` (optionally `--graph <path.dgraph>`).
 
+## Launch and graph editing
 - [ ] Window opens, toolbar/inspector/viewer/canvas visible.
 - [ ] Add node from "Add node" menu; node appears at canvas center and runtime syncs.
-- [ ] Drag node with primary mouse; position updates and persists on Save.
+- [ ] Drag node with primary mouse; position updates on release and persists on Save.
 - [ ] Pan empty canvas with drag; zoom with scroll keeps point under cursor fixed.
 - [ ] Click output port then input port of matching type; wire appears.
 - [ ] Click output port then mismatched input port; error toast shown, no wire added.
-- [ ] Click input port already connected; engine returns error toast, no duplicate wire.
-- [ ] Create feedback loop attempt; cycle rejected with error toast.
+- [ ] Click input port already connected; error toast shown, no duplicate wire.
+- [ ] Attempt feedback cycle; cycle rejected with error toast.
 - [ ] Select node; inspector widgets reflect schema (float/int/bool/enum/string).
-- [ ] Edit float/int within range; change applies without error. Out-of-range value rejected.
-- [ ] Bypass checkbox on selected node toggles `bypass` and syncs.
+- [ ] Edit float/int within range; change applies. Out-of-range value rejected with toast.
+- [ ] Bypass checkbox (or toolbar checkbox) toggles `bypass` and syncs.
 - [ ] Delete key / Delete button removes selected node and its wires.
 - [ ] Viewer shows 1280x720 render of first `core.output` node; no output node shows blank viewer without crash.
-- [ ] Cook error shows in red viewer text; previous frame remains visible where possible.
-- [ ] Capture button triggers one capture for first `core.output` when connected to `core.capture`.
-- [ ] Save/Load roundtrip keeps nodes, wires, params, positions, bypass.
+- [ ] Cook error shows as red node badge (ERR text) and red viewer text; previous frame remains.
+
+## Undo/redo and save/load
+- [ ] Ctrl+Z undoes last edit (param, wire, move, delete, bypass); Ctrl+Shift+Z / Ctrl+Y redoes.
+- [ ] New edit after undo clears redo.
+- [ ] Toolbar path field + Save writes `.dgraph`; Load restores identical graph.
+- [ ] Ctrl+S / Ctrl+O use path field; failed load shows toast and leaves current doc unchanged.
+- [ ] Load clears undo/redo history.
+
+## Perform Mode
+- [ ] F11 or Tab enters Perform Mode: window fullscreen, all egui panels/canvas hidden; `core.output` renders directly to swapchain each frame.
+- [ ] Esc exits Perform Mode: windowed, egui UI restored, viewer still rendering.
+- [ ] Toggle again from UI works after exiting.
+
+## Shader hot reload
+- [ ] With editor running, corrupt a WGSL file in `engine/shaders` (or `DESIGN_ENGINE_SHADERS_DIR`): within ~500 ms error appears in viewer panel (name + message); rendering keeps using previous working pipeline.
+- [ ] Fix WGSL file: within ~500 ms error overlay clears.
+- [ ] Node using reloaded shader keeps cooking; reload works in Perform Mode too (errors visible after exit).
+
+## Capture
+- [ ] Capture button with `core.capture` node connected triggers PNG write to its `path` param; failure shows toast.

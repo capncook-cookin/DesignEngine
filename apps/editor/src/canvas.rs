@@ -287,6 +287,7 @@ pub fn canvas_ui(
     reg: &NodeRegistry,
     view: &mut ViewTransform,
     state: &mut CanvasInteraction,
+    node_errors: &std::collections::HashMap<NodeId, String>,
 ) -> CanvasOutcome {
     let mut outcome = CanvasOutcome {
         changed: false,
@@ -439,23 +440,25 @@ pub fn canvas_ui(
             egui::pos2(origin.x + br[0], origin.y + br[1]),
         );
         let selected = state.selected == Some(nd.id);
+        let err = node_errors.get(&nd.id);
         let fill = if nd.bypass {
             egui::Color32::from_rgb(48, 44, 40)
         } else {
             egui::Color32::from_rgb(40, 44, 54)
         };
         painter.rect_filled(r, 6.0, fill);
+        let stroke_color = if err.is_some() {
+            egui::Color32::from_rgb(255, 90, 90)
+        } else if selected {
+            egui::Color32::from_rgb(120, 180, 255)
+        } else {
+            egui::Color32::from_rgb(90, 96, 110)
+        };
+        let stroke_width = if err.is_some() || selected { 2.5 } else { 1.0 };
         painter.rect_stroke(
             r,
             6.0,
-            egui::Stroke::new(
-                if selected { 2.5 } else { 1.0 },
-                if selected {
-                    egui::Color32::from_rgb(120, 180, 255)
-                } else {
-                    egui::Color32::from_rgb(90, 96, 110)
-                },
-            ),
+            egui::Stroke::new(stroke_width, stroke_color),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -465,6 +468,16 @@ pub fn canvas_ui(
             egui::FontId::proportional(13.0),
             egui::Color32::from_gray(220),
         );
+        if let Some(msg) = err {
+            let short: String = msg.chars().take(24).collect();
+            painter.text(
+                egui::pos2(r.min.x + 8.0, r.max.y - 6.0),
+                egui::Align2::LEFT_BOTTOM,
+                format!("ERR: {short}"),
+                egui::FontId::proportional(11.0),
+                egui::Color32::from_rgb(255, 110, 110),
+            );
+        }
         for (idx, p) in spec.inputs.iter().enumerate() {
             let c = view.graph_to_screen(port_xy(pos, idx, false));
             let center = egui::pos2(origin.x + c[0], origin.y + c[1]);
