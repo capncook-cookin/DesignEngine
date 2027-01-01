@@ -17,7 +17,7 @@
       "name": "Person Matte",
       "pos": [240.0, 40.0],
       "params": {
-        "model_path": "models/matting.onnx",
+        "model_path": "examples/photobooth/models/matting.onnx",
         "resolution": 512,
         "decontamination": true,
         "temporal_blend": 0.25
@@ -39,7 +39,7 @@
       "kind_version": 1,
       "name": "Background Cover",
       "pos": [480.0, 200.0],
-      "params": { "path": "assets/cover.png" },
+      "params": { "path": "examples/photobooth/assets/cover.png" },
       "bypass": false
     },
     {

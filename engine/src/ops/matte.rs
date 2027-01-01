@@ -564,7 +564,7 @@ impl Node for MatteNode {
                         self.model_failed = None;
                     }
                     Err(e) => {
-                        let msg = format!("core.matte model load: {e}");
+                        let msg = format!("core.matte: {e}");
                         self.model_failed = Some((model_path.clone(), msg.clone()));
                         return Err(CookError::Error(msg));
                     }

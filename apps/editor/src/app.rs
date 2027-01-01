@@ -688,7 +688,7 @@ fn run_engine_frame_parts(
                 *error_toast = None;
                 painted = true;
             }
-            Err(e) => *error_toast = Some(format!("cook: {e}")),
+            Err(e) => *error_toast = Some(format!("{e}")),
         }
     }
     if *pending_capture {
@@ -705,12 +705,12 @@ fn run_engine_frame_parts(
             for cid in capture_ids {
                 let mut sink = SinkCtx::new();
                 if let Err(e) = runtime.trigger_capture(cid) {
-                    *error_toast = Some(format!("capture: {e}"));
+                    *error_toast = Some(e.to_string());
                     ok = false;
                     continue;
                 }
                 if let Err(e) = runtime.request_sink(cid, &frame, &mut sink) {
-                    *error_toast = Some(format!("capture: {e}"));
+                    *error_toast = Some(e.to_string());
                     ok = false;
                 }
             }
