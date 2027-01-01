@@ -31,6 +31,11 @@ pub enum Command {
         from: bool,
         to: bool,
     },
+    SetDisplay {
+        node: NodeId,
+        from: bool,
+        to: bool,
+    },
 }
 
 impl Command {
@@ -72,6 +77,19 @@ impl Command {
                     EngineError::Graph(design_engine::error::GraphError::UnknownNode(*node)),
                 )?;
                 nd.bypass = *to;
+            }
+            Command::SetDisplay { node, to, .. } => {
+                if *to {
+                    for other in doc.nodes.iter_mut() {
+                        if other.id != *node {
+                            other.display = false;
+                        }
+                    }
+                }
+                let nd = doc.nodes.iter_mut().find(|n| n.id == *node).ok_or(
+                    EngineError::Graph(design_engine::error::GraphError::UnknownNode(*node)),
+                )?;
+                nd.display = *to;
             }
         }
         Ok(())
@@ -120,6 +138,12 @@ impl Command {
                     EngineError::Graph(design_engine::error::GraphError::UnknownNode(*node)),
                 )?;
                 nd.bypass = *from;
+            }
+            Command::SetDisplay { node, from, .. } => {
+                let nd = doc.nodes.iter_mut().find(|n| n.id == *node).ok_or(
+                    EngineError::Graph(design_engine::error::GraphError::UnknownNode(*node)),
+                )?;
+                nd.display = *from;
             }
         }
         Ok(())
@@ -300,6 +324,8 @@ mod tests {
             pos,
             params: Default::default(),
             bypass: false,
+            display: false,
+            children: None,
         }
     }
 
@@ -372,7 +398,8 @@ mod tests {
 
         // AddNode
         let before = doc.clone();
-        let added = node(3, "t.b", [300.0, 300.0]);
+        let mut added = node(3, "t.b", [300.0, 300.0]);
+        added.name = "t.b2".into();
         st.apply(&mut doc, &reg, Command::AddNode(added)).unwrap();
         assert_eq!(doc.nodes.len(), 3);
         st.undo(&mut doc, &reg);

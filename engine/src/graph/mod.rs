@@ -1,4 +1,5 @@
 pub mod document;
+pub mod flatten;
 pub mod node;
 pub mod pairing;
 pub mod param;

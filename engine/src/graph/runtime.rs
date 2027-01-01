@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::error::{CookError, EngineError, GraphError};
 use crate::gpu::context::GpuContext;
 use crate::graph::document::Document;
+use crate::graph::flatten::{flatten, FlatGraph};
 use crate::graph::node::{
     FrameContext, Node, NodeCookCtx, NodeSpec, Outputs, PortSpec, SinkCtx,
 };
@@ -63,6 +64,7 @@ pub struct GraphRuntime {
     nodes: HashMap<NodeId, NodeRuntime>,
     incoming: HashMap<NodeId, HashMap<String, (NodeId, String)>>,
     outgoing: HashMap<NodeId, Vec<NodeId>>,
+    paths: HashMap<NodeId, String>,
     stats: FrameStats,
     frame_active: bool,
     pending_capture: HashSet<NodeId>,
@@ -76,6 +78,7 @@ impl GraphRuntime {
             nodes: HashMap::new(),
             incoming: HashMap::new(),
             outgoing: HashMap::new(),
+            paths: HashMap::new(),
             stats: FrameStats::default(),
             frame_active: false,
             pending_capture: HashSet::new(),
@@ -99,6 +102,9 @@ impl GraphRuntime {
 
     pub fn sync(&mut self, doc: &Document) -> Result<(), EngineError> {
         doc.validate(&self.registry)?;
+        let FlatGraph { doc: flat_doc, paths } = flatten(doc)?;
+        let doc = &flat_doc;
+        self.paths = paths;
 
         let mut new_incoming: HashMap<NodeId, HashMap<String, (NodeId, String)>> = HashMap::new();
         let mut new_outgoing: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
@@ -309,7 +315,7 @@ impl GraphRuntime {
                 Some((from_node, from_port)) => match self.pull_output(*from_node, from_port, frame) {
                     Ok((v, _)) => Some(v),
                     Err(e) => {
-                        let err = propagate_upstream(*from_node, e);
+                        let err = self.propagate_upstream(*from_node, e);
                         if let Some(rt) = self.nodes.get_mut(&node) {
                             rt.node_error = Some(err.to_string());
                         }
@@ -445,6 +451,26 @@ impl GraphRuntime {
         self.gpu.as_ref()
     }
 
+    /// Path of a flat runtime node (e.g. `/Photo Booth/Matte`) when known.
+    pub fn node_path(&self, node: NodeId) -> Option<&str> {
+        self.paths.get(&node).map(String::as_str)
+    }
+
+    fn propagate_upstream(&self, from_node: NodeId, e: CookError) -> CookError {
+        match e {
+            CookError::Upstream { node, path, cause } => CookError::Upstream {
+                node,
+                path: path.or_else(|| self.paths.get(&node).cloned()),
+                cause,
+            },
+            other => CookError::Upstream {
+                node: from_node,
+                path: self.paths.get(&from_node).cloned(),
+                cause: other.to_string(),
+            },
+        }
+    }
+
     fn output_version(&self, node: NodeId, port: &str) -> Option<u64> {
         let rt = self.nodes.get(&node)?;
         let spec = self.registry.get(&rt.kind)?;
@@ -490,7 +516,7 @@ impl GraphRuntime {
                         input_versions.push(ver);
                     }
                     Err(e) => {
-                        let err = propagate_upstream(*from_node, e);
+                        let err = self.propagate_upstream(*from_node, e);
                         let ver = self.output_version(*from_node, from_port).unwrap_or(0);
                         input_versions.push(ver);
                         inputs.push(None);
@@ -662,16 +688,6 @@ impl GraphRuntime {
                 }
             }
         }
-    }
-}
-
-fn propagate_upstream(from_node: NodeId, e: CookError) -> CookError {
-    match e {
-        CookError::Upstream { node, cause } => CookError::Upstream { node, cause },
-        other => CookError::Upstream {
-            node: from_node,
-            cause: other.to_string(),
-        },
     }
 }
 

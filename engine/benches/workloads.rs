@@ -146,7 +146,7 @@ fn node(id: u64, kind: &str) -> NodeDoc {
     let mut nd = NodeDoc::new(
         NodeId(id),
         kind.to_string(),
-        kind.to_string(),
+        format!("{kind}{id}"),
         [0.0, 0.0],
         Default::default(),
     );

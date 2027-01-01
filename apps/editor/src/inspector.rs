@@ -281,6 +281,8 @@ mod tests {
                 pos: [0.0, 0.0],
                 params: Default::default(),
                 bypass: false,
+                display: false,
+                children: None,
             }],
             wires: vec![],
         }

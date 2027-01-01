@@ -78,7 +78,7 @@ fn frame(id: u64) -> FrameContext {
 }
 
 fn node(id: u64, kind: &str) -> NodeDoc {
-    NodeDoc::new(NodeId(id), kind.into(), kind.into(), [0.0, 0.0], BTreeMap::new())
+    NodeDoc::new(NodeId(id), kind.into(), format!("{kind}{id}"), [0.0, 0.0], BTreeMap::new())
 }
 
 fn wire(from: u64, fp: &str, to: u64, tp: &str) -> Wire {

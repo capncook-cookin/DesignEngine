@@ -45,3 +45,11 @@ Run: `cargo run --release -p editor` (optionally `--graph <path.dgraph>`, `--per
 - [ ] Transform `fit` enum: stretch / contain (transparent borders) / cover (crops).
 - [ ] Bottom Log panel records cook errors; Clear empties it.
 - [ ] `--bench 5` prints fps once per second to stderr and exits after 5s.
+
+## Project model
+- [ ] Add `core.comp` → node shows no ports; double-click enters its network; toolbar shows `/Component`; **Up** returns.
+- [ ] Inside a component, `core.comp_in` (named e.g. `src`) and `core.comp_out` (named `dst`) appear on the parent component as ports `src`/`dst` after returning Up.
+- [ ] Wires through the component render the image end-to-end.
+- [ ] Rename a node in the inspector; duplicate or `/` name is rejected with a toast.
+- [ ] Display checkbox marks one output node; unchecking falls back to first `core.output`.
+- [ ] Nested component (comp inside comp) works and error toast shows `/Outer/Inner/...` path.

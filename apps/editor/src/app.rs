@@ -35,7 +35,12 @@ pub struct EditorApp {
     egui_state: Option<egui_winit::State>,
     egui_renderer: Option<egui_wgpu::Renderer>,
     registry: Arc<NodeRegistry>,
+    /// Full project document (runtime always syncs this).
+    root: Document,
+    /// Currently edited network (root when active_path is empty).
     doc: Document,
+    /// Component node ids from the root to the network being edited.
+    active_path: Vec<NodeId>,
     runtime: GraphRuntime,
     viewer: Option<Viewer>,
     view: ViewTransform,
@@ -87,7 +92,7 @@ impl EditorApp {
             eprintln!("failed to register core ops: {e}");
         }
         let registry = Arc::new(registry);
-        let doc = match &graph_path {
+        let root = match &graph_path {
             Some(p) => match Document::load(p) {
                 Ok(d) => d,
                 Err(e) => {
@@ -105,6 +110,7 @@ impl EditorApp {
                 wires: vec![],
             },
         };
+        let doc = root.clone();
         let path_field = graph_path
             .as_ref()
             .map(|p| p.display().to_string())
@@ -119,7 +125,9 @@ impl EditorApp {
             egui_state: None,
             egui_renderer: None,
             registry,
+            root,
             doc,
+            active_path: Vec::new(),
             runtime,
             viewer: None,
             view: ViewTransform::default(),
@@ -336,7 +344,7 @@ impl EditorApp {
             surface_config,
             gpu,
             runtime,
-            doc,
+            root,
             frame_id,
             last_frame,
             pending_capture,
@@ -363,7 +371,7 @@ impl EditorApp {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let painted = run_engine_frame_parts(
             runtime,
-            doc,
+            root,
             PresentTarget {
                 view: view_tex.clone(),
                 format: config.format,
@@ -413,7 +421,7 @@ impl EditorApp {
         if let Some(target) = self.viewer.as_ref().map(|v| v.present_target()) {
             run_engine_frame_parts(
                 &mut self.runtime,
-                &self.doc,
+                &self.root,
                 target,
                 &mut self.frame_id,
                 &mut self.last_frame,
@@ -431,7 +439,9 @@ impl EditorApp {
             egui_state,
             egui_renderer,
             registry,
+            root,
             doc,
+            active_path,
             runtime,
             viewer,
             view,
@@ -474,12 +484,16 @@ impl EditorApp {
                         .selected_text("Add node")
                         .show_ui(ui, |ui| {
                             for kind in registry.kinds() {
+                                let boundary = kind == "core.comp_in" || kind == "core.comp_out";
+                                if boundary && active_path.is_empty() {
+                                    continue;
+                                }
                                 if ui.selectable_label(false, kind).clicked() {
                                     let center = view.screen_to_graph([400.0, 300.0]);
                                     match canvas::add_node_doc(doc, registry, kind, center) {
                                         Ok(nd) => {
                                             let id = nd.id;
-                                            apply_cmd(undo, doc, registry, runtime, Command::AddNode(nd), error_toast);
+                                            apply_cmd(undo, doc, root, active_path, registry, runtime, Command::AddNode(nd), error_toast);
                                             *dirty = true;
                                             canvas.selected = Some(id);
                                         }
@@ -488,9 +502,35 @@ impl EditorApp {
                                 }
                             }
                         });
+                    if ui.add_enabled(!active_path.is_empty(), egui::Button::new("Up")).clicked() {
+                        store_current(root, active_path, doc);
+                        active_path.pop();
+                        if let Some(net) = root.network(active_path) {
+                            *doc = net.clone();
+                        }
+                        undo.clear();
+                        canvas.selected = None;
+                        canvas.pending_link = None;
+                    }
+                    let mut net = &*root;
+                    let mut crumb = String::from("/");
+                    for id in active_path.iter() {
+                        if let Some(nd) = net.nodes.iter().find(|n| n.id == *id) {
+                            if crumb != "/" {
+                                crumb.push('/');
+                            }
+                            crumb.push_str(&nd.name);
+                            match nd.children.as_deref() {
+                                Some(children) => net = children,
+                                None => break,
+                            }
+                        }
+                    }
+                    ui.label(format!("Network: {crumb}"));
+                    ui.separator();
                     ui.label("Path:");
                     ui.add(egui::TextEdit::singleline(path_field).desired_width(200.0));
-                    if ui.button("Save").clicked() && save_doc(path_field, doc, error_toast) {
+                    if ui.button("Save").clicked() && save_doc(path_field, root, doc, active_path, error_toast) {
                         *dirty = false;
                     }
                     if ui.button("Save…").clicked() {
@@ -500,13 +540,13 @@ impl EditorApp {
                             .save_file()
                         {
                             *path_field = p.to_string_lossy().replace('\\', "/");
-                            if save_doc(path_field, doc, error_toast) {
+                            if save_doc(path_field, root, doc, active_path, error_toast) {
                                 *dirty = false;
                             }
                         }
                     }
                     if ui.button("Load").clicked()
-                        && open_doc(path_field, doc, registry, undo, runtime, error_toast)
+                        && open_doc(path_field, root, doc, active_path, registry, undo, runtime, error_toast)
                     {
                         *dirty = false;
                     }
@@ -516,19 +556,21 @@ impl EditorApp {
                             .pick_file()
                         {
                             *path_field = p.to_string_lossy().replace('\\', "/");
-                            if open_doc(path_field, doc, registry, undo, runtime, error_toast) {
+                            if open_doc(path_field, root, doc, active_path, registry, undo, runtime, error_toast) {
                                 *dirty = false;
                             }
                         }
                     }
                     if ui.button("Undo").clicked() {
                         undo.undo(doc, registry);
-                        sync_after_edit(doc, runtime, error_toast);
+                        store_current(root, active_path, doc);
+                        sync_after_edit(root, runtime, error_toast);
                         *dirty = true;
                     }
                     if ui.button("Redo").clicked() {
                         undo.redo(doc, registry);
-                        sync_after_edit(doc, runtime, error_toast);
+                        store_current(root, active_path, doc);
+                        sync_after_edit(root, runtime, error_toast);
                         *dirty = true;
                     }
                     ui.label(format!("{:.0} fps", *fps));
@@ -540,6 +582,8 @@ impl EditorApp {
                                 apply_cmd(
                                     undo,
                                     doc,
+                                    root,
+                                    active_path,
                                     registry,
                                     runtime,
                                     Command::SetBypass { node: sel, from: cur, to: checked },
@@ -550,7 +594,7 @@ impl EditorApp {
                         }
                         if ui.button("Delete").clicked() {
                             if let Some(cmd) = canvas::delete_node_command(doc, sel) {
-                                apply_cmd(undo, doc, registry, runtime, cmd, error_toast);
+                                apply_cmd(undo, doc, root, active_path, registry, runtime, cmd, error_toast);
                                 *dirty = true;
                             }
                             canvas.selected = None;
@@ -566,18 +610,20 @@ impl EditorApp {
 
             if undo_pressed {
                 undo.undo(doc, registry);
-                sync_after_edit(doc, runtime, error_toast);
+                store_current(root, active_path, doc);
+                sync_after_edit(root, runtime, error_toast);
                 *dirty = true;
             }
             if redo_pressed {
                 undo.redo(doc, registry);
-                sync_after_edit(doc, runtime, error_toast);
+                store_current(root, active_path, doc);
+                sync_after_edit(root, runtime, error_toast);
                 *dirty = true;
             }
-            if save_pressed && save_doc(path_field, doc, error_toast) {
+            if save_pressed && save_doc(path_field, root, doc, active_path, error_toast) {
                 *dirty = false;
             }
-            if open_pressed && open_doc(path_field, doc, registry, undo, runtime, error_toast) {
+            if open_pressed && open_doc(path_field, root, doc, active_path, registry, undo, runtime, error_toast) {
                 *dirty = false;
             }
 
@@ -585,6 +631,43 @@ impl EditorApp {
                 .resizable(true)
                 .default_size(280.0)
                 .show(ui, |ui| {
+                    if let Some(sel) = canvas.selected {
+                        if let Some(nd) = doc.nodes.iter().find(|n| n.id == sel).cloned() {
+                            ui.horizontal(|ui| {
+                                ui.label("Name:");
+                                let mut name = nd.name.clone();
+                                let resp = ui.add(egui::TextEdit::singleline(&mut name).desired_width(140.0));
+                                if resp.lost_focus() && name != nd.name && !name.is_empty() {
+                                    apply_cmd(
+                                        undo,
+                                        doc,
+                                        root,
+                                        active_path,
+                                        registry,
+                                        runtime,
+                                        Command::RenameNode { node: sel, from: nd.name.clone(), to: name },
+                                        error_toast,
+                                    );
+                                    *dirty = true;
+                                }
+                                let mut disp = nd.display;
+                                if ui.checkbox(&mut disp, "Display").changed() {
+                                    apply_cmd(
+                                        undo,
+                                        doc,
+                                        root,
+                                        active_path,
+                                        registry,
+                                        runtime,
+                                        Command::SetDisplay { node: sel, from: nd.display, to: disp },
+                                        error_toast,
+                                    );
+                                    *dirty = true;
+                                }
+                            });
+                            ui.separator();
+                        }
+                    }
                     if let Some((node, key, value)) = inspector::inspector_ui(ui, doc, registry, canvas.selected) {
                         let old: Option<ParamValue> = doc
                             .nodes
@@ -597,7 +680,7 @@ impl EditorApp {
                             old,
                             new: value,
                         };
-                        apply_cmd(undo, doc, registry, runtime, cmd, error_toast);
+                        apply_cmd(undo, doc, root, active_path, registry, runtime, cmd, error_toast);
                         *dirty = true;
                     }
                 });
@@ -667,13 +750,28 @@ impl EditorApp {
                     *error_toast = Some(err);
                 }
                 for cmd in outcome.commands {
-                    apply_cmd(undo, doc, registry, runtime, cmd, error_toast);
+                    apply_cmd(undo, doc, root, active_path, registry, runtime, cmd, error_toast);
                     *dirty = true;
+                }
+                if let Some(comp_id) = outcome.enter_comp {
+                    if let Some(children) = doc
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == comp_id)
+                        .and_then(|n| n.children.as_deref().cloned())
+                    {
+                        store_current(root, active_path, doc);
+                        active_path.push(comp_id);
+                        *doc = children;
+                        undo.clear();
+                        canvas.selected = None;
+                        canvas.pending_link = None;
+                    }
                 }
                 if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
                     if let Some(sel) = canvas.selected {
                         if let Some(cmd) = canvas::delete_node_command(doc, sel) {
-                            apply_cmd(undo, doc, registry, runtime, cmd, error_toast);
+                            apply_cmd(undo, doc, root, active_path, registry, runtime, cmd, error_toast);
                             *dirty = true;
                         }
                         canvas.selected = None;
@@ -784,12 +882,22 @@ fn run_engine_frame_parts(
     };
     runtime.begin_frame(&frame);
     let mut painted = false;
-    if let Some(out_id) = doc
-        .nodes
-        .iter()
-        .find(|n| n.kind == "core.output")
-        .map(|n| n.id)
-    {
+    // Display flag selects the presented output node; only `core.output` can
+    // present in v0, so fall back to the first output when another node is flagged.
+    let out_id = doc
+        .display_node()
+        .filter(|id| {
+            doc.nodes
+                .iter()
+                .any(|n| n.id == *id && n.kind == "core.output")
+        })
+        .or_else(|| {
+            doc.nodes
+                .iter()
+                .find(|n| n.kind == "core.output")
+                .map(|n| n.id)
+        });
+    if let Some(out_id) = out_id {
         let mut sink = SinkCtx {
             present: Some(target),
         };
@@ -814,6 +922,7 @@ fn run_engine_frame_parts(
         }
     }
     if *pending_capture {
+        // Capture triggers resolve top-level networks only in v0.
         let capture_ids: Vec<NodeId> = doc
             .nodes
             .iter()
@@ -844,9 +953,22 @@ fn run_engine_frame_parts(
     painted
 }
 
-fn save_doc(path: &str, doc: &Document, error_toast: &mut Option<String>) -> bool {
+fn store_current(root: &mut Document, active_path: &[NodeId], current: &Document) {
+    if let Some(net) = root.network_mut(active_path) {
+        *net = current.clone();
+    }
+}
+
+fn save_doc(
+    path: &str,
+    root: &mut Document,
+    doc: &Document,
+    active_path: &[NodeId],
+    error_toast: &mut Option<String>,
+) -> bool {
+    store_current(root, active_path, doc);
     let p = PathBuf::from(path);
-    match doc.save(&p) {
+    match root.save(&p) {
         Ok(()) => {
             *error_toast = None;
             true
@@ -858,9 +980,12 @@ fn save_doc(path: &str, doc: &Document, error_toast: &mut Option<String>) -> boo
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_doc(
     path: &str,
+    root: &mut Document,
     doc: &mut Document,
+    active_path: &mut Vec<NodeId>,
     registry: &NodeRegistry,
     undo: &mut UndoStack,
     runtime: &mut GraphRuntime,
@@ -873,15 +998,17 @@ fn open_doc(
                 *error_toast = Some(format!("load: invalid graph: {e}"));
                 return false;
             }
-            let previous = doc.clone();
-            *doc = loaded;
-            if let Err(e) = runtime.sync(doc) {
-                *doc = previous;
-                let _ = runtime.sync(doc);
+            let previous = root.clone();
+            *root = loaded;
+            if let Err(e) = runtime.sync(root) {
+                *root = previous;
+                let _ = runtime.sync(root);
                 *error_toast = Some(format!("sync: {e}"));
                 return false;
             }
             runtime.reset_all();
+            active_path.clear();
+            *doc = root.clone();
             undo.clear();
             *error_toast = None;
             true
@@ -893,22 +1020,28 @@ fn open_doc(
     }
 }
 
-fn sync_after_edit(doc: &Document, runtime: &mut GraphRuntime, error_toast: &mut Option<String>) {
-    if let Err(e) = runtime.sync(doc) {
+fn sync_after_edit(root: &Document, runtime: &mut GraphRuntime, error_toast: &mut Option<String>) {
+    if let Err(e) = runtime.sync(root) {
         *error_toast = Some(format!("sync: {e}"));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_cmd(
     undo: &mut UndoStack,
     doc: &mut Document,
+    root: &mut Document,
+    active_path: &[NodeId],
     registry: &NodeRegistry,
     runtime: &mut GraphRuntime,
     cmd: Command,
     error_toast: &mut Option<String>,
 ) {
     match undo.apply(doc, registry, cmd) {
-        Ok(()) => sync_after_edit(doc, runtime, error_toast),
+        Ok(()) => {
+            store_current(root, active_path, doc);
+            sync_after_edit(root, runtime, error_toast);
+        }
         Err(e) => *error_toast = Some(e.to_string()),
     }
 }

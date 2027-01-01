@@ -70,6 +70,8 @@ fn sample_doc() -> Document {
                 params: overrides,
                 pos: [10.0, 20.0],
                 bypass: true,
+                display: false,
+                children: None,
             },
             NodeDoc::new(NodeId(2), "test.pass".into(), "B".into(), [30.0, 40.0], BTreeMap::new()),
         ],

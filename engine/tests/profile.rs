@@ -129,6 +129,8 @@ fn single_node_doc(kind: &str) -> Document {
             pos: [0.0, 0.0],
             params: Default::default(),
             bypass: false,
+            display: false,
+            children: None,
         }],
         wires: vec![],
     }
@@ -146,6 +148,8 @@ fn doc_chain() -> Document {
                 pos: [0.0, 0.0],
                 params: Default::default(),
                 bypass: false,
+                display: false,
+                children: None,
             },
             NodeDoc {
                 id: NodeId(2),
@@ -155,6 +159,8 @@ fn doc_chain() -> Document {
                 pos: [0.0, 0.0],
                 params: Default::default(),
                 bypass: false,
+                display: false,
+                children: None,
             },
         ],
         wires: vec![Wire {

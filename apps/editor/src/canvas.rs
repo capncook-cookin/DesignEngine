@@ -1,6 +1,8 @@
 use design_engine::error::GraphError;
-use design_engine::graph::document::{Document, NodeDoc, Wire};
-use design_engine::graph::node::NodeSpec;
+use design_engine::graph::document::{
+    node_ports, Document, NodeDoc, Wire, FORMAT_VERSION, KIND_COMP,
+};
+use design_engine::graph::node::PortSpec;
 use design_engine::graph::registry::NodeRegistry;
 use design_engine::graph::value::{NodeId, PortType};
 
@@ -74,8 +76,8 @@ pub fn output_port_pos(
     port: &str,
 ) -> Option<[f32; 2]> {
     let nd = doc.nodes.iter().find(|n| n.id == node)?;
-    let spec = reg.get(&nd.kind)?;
-    let idx = spec.outputs.iter().position(|p| p.name == port)?;
+    let (_, outputs) = node_ports(doc, reg, nd).ok()?;
+    let idx = outputs.iter().position(|p| p.name == port)?;
     Some(port_xy(nd.pos, idx, true))
 }
 
@@ -86,8 +88,8 @@ pub fn input_port_pos(
     port: &str,
 ) -> Option<[f32; 2]> {
     let nd = doc.nodes.iter().find(|n| n.id == node)?;
-    let spec = reg.get(&nd.kind)?;
-    let idx = spec.inputs.iter().position(|p| p.name == port)?;
+    let (inputs, _) = node_ports(doc, reg, nd).ok()?;
+    let idx = inputs.iter().position(|p| p.name == port)?;
     Some(port_xy(nd.pos, idx, false))
 }
 
@@ -99,13 +101,13 @@ pub fn hit_test(
 ) -> Option<Hit> {
     let g = view.screen_to_graph(screen);
     for nd in doc.nodes.iter().rev() {
-        let Some(spec) = reg.get(&nd.kind) else {
+        let Ok((inputs, outputs)) = node_ports(doc, reg, nd) else {
             continue;
         };
-        if let Some((name, _)) = nearest_port(spec, nd, true, g, PORT_HIT_RADIUS) {
+        if let Some((name, _)) = nearest_port(&outputs, nd, true, g, PORT_HIT_RADIUS) {
             return Some(Hit::OutputPort(nd.id, name));
         }
-        if let Some((name, _)) = nearest_port(spec, nd, false, g, PORT_HIT_RADIUS) {
+        if let Some((name, _)) = nearest_port(&inputs, nd, false, g, PORT_HIT_RADIUS) {
             return Some(Hit::InputPort(nd.id, name));
         }
         if g[0] >= nd.pos[0]
@@ -120,13 +122,12 @@ pub fn hit_test(
 }
 
 fn nearest_port(
-    spec: &NodeSpec,
+    ports: &[PortSpec],
     nd: &NodeDoc,
     outputs: bool,
     g: [f32; 2],
     radius: f32,
 ) -> Option<(String, [f32; 2])> {
-    let ports = if outputs { &spec.outputs } else { &spec.inputs };
     let mut best: Option<(f32, String, [f32; 2])> = None;
     for (idx, p) in ports.iter().enumerate() {
         let c = port_xy(nd.pos, idx, outputs);
@@ -155,22 +156,16 @@ pub fn try_connect(
 ) -> Result<Wire, GraphError> {
     let from_node = find_node(doc, from.0)?;
     let to_node = find_node(doc, to.0)?;
-    let from_spec = reg
-        .get(&from_node.kind)
-        .ok_or_else(|| GraphError::UnknownKind(from_node.kind.clone()))?;
-    let to_spec = reg
-        .get(&to_node.kind)
-        .ok_or_else(|| GraphError::UnknownKind(to_node.kind.clone()))?;
-    let out_port = from_spec
-        .outputs
+    let (_, from_outputs) = node_ports(doc, reg, from_node)?;
+    let (to_inputs, _) = node_ports(doc, reg, to_node)?;
+    let out_port = from_outputs
         .iter()
         .find(|p| p.name == from.1)
         .ok_or_else(|| GraphError::UnknownPort {
             node: from.0,
             port: from.1.to_string(),
         })?;
-    let in_port = to_spec
-        .inputs
+    let in_port = to_inputs
         .iter()
         .find(|p| p.name == to.1)
         .ok_or_else(|| GraphError::UnknownPort {
@@ -216,6 +211,13 @@ pub fn add_node_doc(
         .collect();
     let mut nd = NodeDoc::new(id, kind.to_string(), spec.display_name.clone(), pos, params);
     nd.kind_version = spec.version;
+    if kind == KIND_COMP {
+        nd.children = Some(Box::new(Document {
+            format_version: FORMAT_VERSION,
+            nodes: vec![],
+            wires: vec![],
+        }));
+    }
     Ok(nd)
 }
 
@@ -279,6 +281,7 @@ pub struct CanvasOutcome {
     pub changed: bool,
     pub error: Option<String>,
     pub commands: Vec<Command>,
+    pub enter_comp: Option<NodeId>,
 }
 
 pub fn canvas_ui(
@@ -293,6 +296,7 @@ pub fn canvas_ui(
         changed: false,
         error: None,
         commands: Vec::new(),
+        enter_comp: None,
     };
     let rect = ui.available_rect_before_wrap();
     let painter = ui.painter_at(rect);
@@ -366,6 +370,19 @@ pub fn canvas_ui(
         }
     }
 
+    if response.double_clicked_by(egui::PointerButton::Primary) {
+        if let Some(p) = response.interact_pointer_pos().map(local) {
+            if let Some(Hit::Node(id)) = hit_test(doc, reg, view, p) {
+                if doc
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == id && n.kind == KIND_COMP)
+                {
+                    outcome.enter_comp = Some(id);
+                }
+            }
+        }
+    }
     if response.clicked_by(egui::PointerButton::Primary) {
         if let Some(p) = response.interact_pointer_pos().map(local) {
             match hit_test(doc, reg, view, p) {
@@ -424,7 +441,7 @@ pub fn canvas_ui(
 
     // Draw nodes and ports.
     for nd in &doc.nodes {
-        let Some(spec) = reg.get(&nd.kind) else {
+        let Ok((in_ports, out_ports)) = node_ports(doc, reg, nd) else {
             continue;
         };
         let pos = match state.dragging {
@@ -478,15 +495,31 @@ pub fn canvas_ui(
                 egui::Color32::from_rgb(255, 110, 110),
             );
         }
-        for (idx, p) in spec.inputs.iter().enumerate() {
+        for (idx, p) in in_ports.iter().enumerate() {
             let c = view.graph_to_screen(port_xy(pos, idx, false));
             let center = egui::pos2(origin.x + c[0], origin.y + c[1]);
             painter.circle_filled(center, 4.0, port_color(p.ty));
         }
-        for (idx, p) in spec.outputs.iter().enumerate() {
+        for (idx, p) in out_ports.iter().enumerate() {
             let c = view.graph_to_screen(port_xy(pos, idx, true));
             let center = egui::pos2(origin.x + c[0], origin.y + c[1]);
             painter.circle_filled(center, 4.0, port_color(p.ty));
+        }
+        if nd.display {
+            painter.circle_filled(
+                egui::pos2(r.max.x - 10.0, r.min.y + 10.0),
+                4.0,
+                egui::Color32::from_rgb(120, 230, 140),
+            );
+        }
+        if nd.kind == KIND_COMP {
+            painter.text(
+                egui::pos2(r.max.x - 8.0, r.min.y + 6.0),
+                egui::Align2::RIGHT_TOP,
+                "comp",
+                egui::FontId::proportional(10.0),
+                egui::Color32::from_gray(150),
+            );
         }
     }
 
@@ -561,6 +594,45 @@ mod tests {
             vec![],
         ))
         .unwrap();
+        r.register(NodeSpec {
+            kind: KIND_COMP.into(),
+            version: 1,
+            display_name: "Component".into(),
+            inputs: vec![],
+            outputs: vec![],
+            params: ParamSchema::new(vec![]),
+            time_dependent: false,
+            factory: |_| Box::new(NoopNode),
+        })
+        .unwrap();
+        r.register(NodeSpec {
+            kind: "core.comp_in".into(),
+            version: 1,
+            display_name: "In".into(),
+            inputs: vec![],
+            outputs: vec![PortSpec {
+                name: "image".into(),
+                ty: PortType::Texture,
+            }],
+            params: ParamSchema::new(vec![]),
+            time_dependent: false,
+            factory: |_| Box::new(NoopNode),
+        })
+        .unwrap();
+        r.register(NodeSpec {
+            kind: "core.comp_out".into(),
+            version: 1,
+            display_name: "Out".into(),
+            inputs: vec![PortSpec {
+                name: "image".into(),
+                ty: PortType::Texture,
+            }],
+            outputs: vec![],
+            params: ParamSchema::new(vec![]),
+            time_dependent: false,
+            factory: |_| Box::new(NoopNode),
+        })
+        .unwrap();
         r
     }
 
@@ -569,10 +641,12 @@ mod tests {
             id: NodeId(id),
             kind: kind.into(),
             kind_version: 1,
-            name: kind.into(),
+            name: format!("{kind}{id}"),
             pos,
             params: Default::default(),
             bypass: false,
+            display: false,
+            children: None,
         }
     }
 
@@ -697,6 +771,47 @@ mod tests {
 
         delete_node(&mut d, NodeId(3));
         assert!(d.nodes.iter().all(|n| n.id != NodeId(3)));
+    }
+
+    #[test]
+    fn comp_node_gets_children_and_derives_ports_from_boundary_nodes() {
+        let reg = registry();
+        let mut d = doc();
+        let comp_id = add_node(&mut d, &reg, KIND_COMP, [0.0, 0.0]).unwrap();
+        let comp = d.nodes.iter_mut().find(|n| n.id == comp_id).unwrap();
+        let children = comp.children.as_deref_mut().expect("comp has children");
+        children.nodes.push(NodeDoc::new(
+            NodeId(10),
+            "core.comp_in".into(),
+            "src".into(),
+            [0.0, 0.0],
+            Default::default(),
+        ));
+        children.nodes.push(NodeDoc::new(
+            NodeId(11),
+            "core.comp_out".into(),
+            "dst".into(),
+            [100.0, 0.0],
+            Default::default(),
+        ));
+        children.wires.push(Wire {
+            from_node: NodeId(10),
+            from_port: "image".into(),
+            to_node: NodeId(11),
+            to_port: "image".into(),
+        });
+        d.validate(&reg).unwrap();
+
+        assert!(input_port_pos(&reg, &d, comp_id, "src").is_some());
+        assert!(output_port_pos(&reg, &d, comp_id, "dst").is_some());
+        assert!(output_port_pos(&reg, &d, comp_id, "missing").is_none());
+
+        // Wire through the component to a sink using its dynamic ports.
+        let w = try_connect(&d, &reg, (NodeId(2), "out"), (comp_id, "src")).unwrap();
+        d.wires.push(w);
+        let w2 = try_connect(&d, &reg, (comp_id, "dst"), (NodeId(3), "tex")).unwrap();
+        d.wires.push(w2);
+        d.validate(&reg).unwrap();
     }
 
     #[test]

@@ -20,6 +20,13 @@ L0 engine core and L1 first slice implemented: pull-based graph runtime, typed p
 - Tests: `cargo test --workspace`
 - Editor manual smoke checklist: [`docs/editor-smoke-checklist.md`](docs/editor-smoke-checklist.md)
 
+## Project model
+
+- Networks are hierarchical like TouchDesigner: a `core.comp` node holds a child network (`children` in the `.dgraph` JSON). Double-click a component in the editor to enter its network; **Up** returns to the parent; the toolbar shows the current network path (`/Photo Booth/...`).
+- Component ports are derived from boundary nodes inside the network: add `core.comp_in` to expose an input port and `core.comp_out` to expose an output port, both named after the boundary node. v0 boundary ports are `Texture` only. The runtime flattens components at sync (inner nodes get runtime ids above the document ids; top-level ids are preserved) and rewires boundary wires directly.
+- Every non-empty node name must be unique inside its network and must not contain `/`; runtime errors show the network path (`upstream: node /Photo Booth/Matte: ...`).
+- `display: true` (one per network, editor checkbox **Display**) picks the output node the viewer/Perform Mode presents; without a flag the first `core.output` is used.
+
 ## Docs
 
 - [`docs/handoffs/native-engine-handoff.md`](docs/handoffs/native-engine-handoff.md) — decision context and research.

@@ -30,6 +30,10 @@ pub enum GraphError {
     UnknownKindVersion { kind: String, version: u32 },
     #[error("duplicate node id: {0:?}")]
     DuplicateNodeId(NodeId),
+    #[error("duplicate node name: {0}")]
+    DuplicateName(String),
+    #[error("invalid graph: {0}")]
+    Invalid(String),
     #[error("unknown node: {0:?}")]
     UnknownNode(NodeId),
     #[error("unknown port: node {node:?} port {port}")]
@@ -75,15 +79,31 @@ pub enum FormatError {
     Io(String),
 }
 
-#[derive(Debug, Error, Clone)]
+#[derive(Debug, Clone)]
 pub enum CookError {
-    #[error("not ready")]
     NotReady,
-    #[error("upstream: node {node:?}: {cause}")]
-    Upstream { node: NodeId, cause: String },
-    #[error("{0}")]
+    Upstream {
+        node: NodeId,
+        path: Option<String>,
+        cause: String,
+    },
     Error(String),
 }
+
+impl std::fmt::Display for CookError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CookError::NotReady => write!(f, "not ready"),
+            CookError::Upstream { node, path, cause } => match path {
+                Some(p) => write!(f, "upstream: node {p}: {cause}"),
+                None => write!(f, "upstream: node {node:?}: {cause}"),
+            },
+            CookError::Error(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CookError {}
 
 #[derive(Debug, Error)]
 pub enum GpuError {
