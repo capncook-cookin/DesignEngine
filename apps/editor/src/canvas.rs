@@ -4,6 +4,8 @@ use design_engine::graph::node::NodeSpec;
 use design_engine::graph::registry::NodeRegistry;
 use design_engine::graph::value::{NodeId, PortType};
 
+use crate::commands::Command;
+
 pub const NODE_SIZE: [f32; 2] = [180.0, 60.0];
 const PORT_HIT_RADIUS: f32 = 7.0;
 const PORT_SPACING: f32 = 16.0;
@@ -195,12 +197,12 @@ pub fn try_connect(
     Ok(wire)
 }
 
-pub fn add_node(
-    doc: &mut Document,
+pub fn add_node_doc(
+    doc: &Document,
     reg: &NodeRegistry,
     kind: &str,
     pos: [f32; 2],
-) -> Result<NodeId, GraphError> {
+) -> Result<NodeDoc, GraphError> {
     let spec = reg
         .get(kind)
         .ok_or_else(|| GraphError::UnknownKind(kind.to_string()))?;
@@ -214,8 +216,30 @@ pub fn add_node(
         .collect();
     let mut nd = NodeDoc::new(id, kind.to_string(), spec.display_name.clone(), pos, params);
     nd.kind_version = spec.version;
+    Ok(nd)
+}
+
+pub fn add_node(
+    doc: &mut Document,
+    reg: &NodeRegistry,
+    kind: &str,
+    pos: [f32; 2],
+) -> Result<NodeId, GraphError> {
+    let nd = add_node_doc(doc, reg, kind, pos)?;
+    let id = nd.id;
     doc.nodes.push(nd);
     Ok(id)
+}
+
+pub fn delete_node_command(doc: &Document, id: NodeId) -> Option<Command> {
+    let node = doc.nodes.iter().find(|n| n.id == id)?.clone();
+    let wires: Vec<Wire> = doc
+        .wires
+        .iter()
+        .filter(|w| w.from_node == id || w.to_node == id)
+        .cloned()
+        .collect();
+    Some(Command::RemoveNode { node, wires })
 }
 
 pub fn delete_node(doc: &mut Document, id: NodeId) {
@@ -235,22 +259,31 @@ pub fn set_bypass(doc: &mut Document, id: NodeId, bypass: bool) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DragState {
+    node: NodeId,
+    grab: [f32; 2],
+    start: [f32; 2],
+    delta: [f32; 2],
+}
+
 #[derive(Default)]
 pub struct CanvasInteraction {
     pub selected: Option<NodeId>,
     pub pending_link: Option<(NodeId, String)>,
-    dragging: Option<(NodeId, [f32; 2], [f32; 2])>, // (node, grab offset in graph, last pointer screen)
+    dragging: Option<DragState>,
     panning: Option<[f32; 2]>,
 }
 
 pub struct CanvasOutcome {
     pub changed: bool,
     pub error: Option<String>,
+    pub commands: Vec<Command>,
 }
 
 pub fn canvas_ui(
     ui: &mut egui::Ui,
-    doc: &mut Document,
+    doc: &Document,
     reg: &NodeRegistry,
     view: &mut ViewTransform,
     state: &mut CanvasInteraction,
@@ -258,6 +291,7 @@ pub fn canvas_ui(
     let mut outcome = CanvasOutcome {
         changed: false,
         error: None,
+        commands: Vec::new(),
     };
     let rect = ui.available_rect_before_wrap();
     let painter = ui.painter_at(rect);
@@ -281,7 +315,12 @@ pub fn canvas_ui(
                 Some(Hit::Node(id)) => {
                     let nd_pos = doc.nodes.iter().find(|n| n.id == id).map(|n| n.pos).unwrap_or_default();
                     let g = view.screen_to_graph(p);
-                    state.dragging = Some((id, [g[0] - nd_pos[0], g[1] - nd_pos[1]], p));
+                    state.dragging = Some(DragState {
+                        node: id,
+                        grab: [g[0] - nd_pos[0], g[1] - nd_pos[1]],
+                        start: nd_pos,
+                        delta: [0.0, 0.0],
+                    });
                 }
                 None => state.panning = Some(p),
                 _ => {}
@@ -289,11 +328,13 @@ pub fn canvas_ui(
         }
     }
     if response.dragged_by(egui::PointerButton::Primary) {
-        if let Some((id, grab, _)) = state.dragging {
+        if let Some(drag) = state.dragging {
             if let Some(p) = pointer {
                 let g = view.screen_to_graph(p);
-                move_node(doc, id, [g[0] - grab[0], g[1] - grab[1]]);
-                outcome.changed = true;
+                state.dragging = Some(DragState {
+                    delta: [g[0] - drag.grab[0] - drag.start[0], g[1] - drag.grab[1] - drag.start[1]],
+                    ..drag
+                });
             }
         } else if let Some(last) = state.panning {
             if let Some(p) = pointer {
@@ -304,7 +345,16 @@ pub fn canvas_ui(
         }
     }
     if response.drag_stopped() {
-        state.dragging = None;
+        if let Some(drag) = state.dragging.take() {
+            if drag.delta != [0.0, 0.0] {
+                outcome.commands.push(Command::MoveNode {
+                    node: drag.node,
+                    from: drag.start,
+                    to: [drag.start[0] + drag.delta[0], drag.start[1] + drag.delta[1]],
+                });
+                outcome.changed = true;
+            }
+        }
         state.panning = None;
     }
 
@@ -327,7 +377,7 @@ pub fn canvas_ui(
                     if let Some((from_node, from_port)) = state.pending_link.clone() {
                         match try_connect(doc, reg, (from_node, &from_port), (id, &port)) {
                             Ok(w) => {
-                                doc.wires.push(w);
+                                outcome.commands.push(Command::Connect(w));
                                 outcome.changed = true;
                             }
                             Err(e) => outcome.error = Some(e.to_string()),
@@ -376,8 +426,14 @@ pub fn canvas_ui(
         let Some(spec) = reg.get(&nd.kind) else {
             continue;
         };
-        let tl = view.graph_to_screen(nd.pos);
-        let br = view.graph_to_screen([nd.pos[0] + NODE_SIZE[0], nd.pos[1] + NODE_SIZE[1]]);
+        let pos = match state.dragging {
+            Some(d) if d.node == nd.id => {
+                [nd.pos[0] + d.delta[0], nd.pos[1] + d.delta[1]]
+            }
+            _ => nd.pos,
+        };
+        let tl = view.graph_to_screen(pos);
+        let br = view.graph_to_screen([pos[0] + NODE_SIZE[0], pos[1] + NODE_SIZE[1]]);
         let r = egui::Rect::from_min_max(
             egui::pos2(origin.x + tl[0], origin.y + tl[1]),
             egui::pos2(origin.x + br[0], origin.y + br[1]),
@@ -410,12 +466,12 @@ pub fn canvas_ui(
             egui::Color32::from_gray(220),
         );
         for (idx, p) in spec.inputs.iter().enumerate() {
-            let c = view.graph_to_screen(port_xy(nd.pos, idx, false));
+            let c = view.graph_to_screen(port_xy(pos, idx, false));
             let center = egui::pos2(origin.x + c[0], origin.y + c[1]);
             painter.circle_filled(center, 4.0, port_color(p.ty));
         }
         for (idx, p) in spec.outputs.iter().enumerate() {
-            let c = view.graph_to_screen(port_xy(nd.pos, idx, true));
+            let c = view.graph_to_screen(port_xy(pos, idx, true));
             let center = egui::pos2(origin.x + c[0], origin.y + c[1]);
             painter.circle_filled(center, 4.0, port_color(p.ty));
         }

@@ -14,12 +14,14 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
 
+use design_engine::graph::param::ParamValue;
+
 use crate::canvas::{self, CanvasInteraction, ViewTransform};
+use crate::commands::{Command, UndoStack};
 use crate::inspector;
 use crate::viewer::Viewer;
 
 pub struct EditorApp {
-    graph_path: Option<PathBuf>,
     window: Option<Arc<Window>>,
     surface: Option<wgpu::Surface<'static>>,
     surface_config: Option<wgpu::SurfaceConfiguration>,
@@ -33,6 +35,8 @@ pub struct EditorApp {
     viewer: Option<Viewer>,
     view: ViewTransform,
     canvas: CanvasInteraction,
+    undo: UndoStack,
+    path_field: String,
     pending_capture: bool,
     error_toast: Option<String>,
     frame_id: u64,
@@ -78,9 +82,12 @@ impl EditorApp {
                 wires: vec![],
             },
         };
+        let path_field = graph_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "project.dgraph".to_string());
         let runtime = GraphRuntime::new(registry.clone(), None);
         Self {
-            graph_path,
             window: None,
             surface: None,
             surface_config: None,
@@ -94,6 +101,8 @@ impl EditorApp {
             viewer: None,
             view: ViewTransform::default(),
             canvas: CanvasInteraction::default(),
+            undo: UndoStack::new(),
+            path_field,
             pending_capture: false,
             error_toast: None,
             frame_id: 0,
@@ -256,9 +265,10 @@ impl EditorApp {
             viewer,
             view,
             canvas,
+            undo,
             error_toast,
-            graph_path,
             pending_capture,
+            path_field,
             ..
         } = self;
         let (Some(surface), Some(config), Some(gpu)) = (surface.as_ref(), surface_config.as_ref(), gpu.as_ref()) else {
@@ -270,75 +280,74 @@ impl EditorApp {
 
         let raw_input = state.take_egui_input(window.as_ref());
         let full_output = egui_ctx.run_ui(raw_input, |ui| {
+            let (undo_pressed, redo_pressed, save_pressed, open_pressed) = ui.input(|i| {
+                let cmd = i.modifiers.command;
+                (
+                    cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                    cmd && (i.key_pressed(egui::Key::Y)
+                        || (i.modifiers.shift && i.key_pressed(egui::Key::Z))),
+                    cmd && i.key_pressed(egui::Key::S),
+                    cmd && i.key_pressed(egui::Key::O),
+                )
+            });
+
             egui::Panel::top("toolbar").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong("DesignEngine");
                     ui.separator();
-                    // Add node menu
                     egui::ComboBox::from_id_salt("add_node")
                         .selected_text("Add node")
                         .show_ui(ui, |ui| {
                             for kind in registry.kinds() {
                                 if ui.selectable_label(false, kind).clicked() {
                                     let center = view.screen_to_graph([400.0, 300.0]);
-                                    match canvas::add_node(doc, registry, kind, center) {
-                                        Ok(id) => {
+                                    match canvas::add_node_doc(doc, registry, kind, center) {
+                                        Ok(nd) => {
+                                            let id = nd.id;
+                                            apply_cmd(undo, doc, registry, runtime, Command::AddNode(nd), error_toast);
                                             canvas.selected = Some(id);
-                                            if let Err(e) = runtime.sync(doc) {
-                                                *error_toast = Some(format!("sync: {e}"));
-                                            }
                                         }
                                         Err(e) => *error_toast = Some(e.to_string()),
                                     }
                                 }
                             }
                         });
+                    ui.label("Path:");
+                    ui.add(egui::TextEdit::singleline(path_field).desired_width(200.0));
                     if ui.button("Save").clicked() {
-                        if let Some(p) = graph_path.as_ref() {
-                            match doc.save(p) {
-                                Ok(()) => *error_toast = None,
-                                Err(e) => *error_toast = Some(format!("save: {e}")),
-                            }
-                        } else {
-                            let p = PathBuf::from("graph.dgraph");
-                            match doc.save(&p) {
-                                Ok(()) => {
-                                    *graph_path = Some(p);
-                                    *error_toast = None;
-                                }
-                                Err(e) => *error_toast = Some(format!("save: {e}")),
-                            }
-                        }
+                        save_doc(path_field, doc, error_toast);
                     }
                     if ui.button("Load").clicked() {
-                        if let Some(p) = graph_path.as_ref() {
-                            match Document::load(p) {
-                                Ok(loaded) => {
-                                    *doc = loaded;
-                                    if let Err(e) = runtime.sync(doc) {
-                                        *error_toast = Some(format!("sync: {e}"));
-                                    } else {
-                                        *error_toast = None;
-                                    }
-                                }
-                                Err(e) => *error_toast = Some(format!("load: {e}")),
-                            }
-                        }
+                        open_doc(path_field, doc, undo, runtime, error_toast);
+                    }
+                    if ui.button("Undo").clicked() {
+                        undo.undo(doc, registry);
+                        sync_after_edit(doc, runtime, error_toast);
+                    }
+                    if ui.button("Redo").clicked() {
+                        undo.redo(doc, registry);
+                        sync_after_edit(doc, runtime, error_toast);
                     }
                     if let Some(sel) = canvas.selected {
-                        if let Some(nd) = doc.nodes.iter_mut().find(|n| n.id == sel) {
-                            if ui.checkbox(&mut nd.bypass, "Bypass").changed() {
-                                if let Err(e) = runtime.sync(doc) {
-                                    *error_toast = Some(format!("sync: {e}"));
-                                }
+                        if let Some(nd) = doc.nodes.iter().find(|n| n.id == sel) {
+                            let cur = nd.bypass;
+                            let mut checked = cur;
+                            if ui.checkbox(&mut checked, "Bypass").changed() {
+                                apply_cmd(
+                                    undo,
+                                    doc,
+                                    registry,
+                                    runtime,
+                                    Command::SetBypass { node: sel, from: cur, to: checked },
+                                    error_toast,
+                                );
                             }
-                            if ui.button("Delete").clicked() {
-                                canvas::delete_node(doc, sel);
-                                canvas.selected = None;
-                                if let Err(e) = runtime.sync(doc) {
-                                    *error_toast = Some(format!("sync: {e}"));
-                                }
+                        }
+                        if ui.button("Delete").clicked() {
+                            if let Some(cmd) = canvas::delete_node_command(doc, sel) {
+                                apply_cmd(undo, doc, registry, runtime, cmd, error_toast);
                             }
+                            canvas.selected = None;
                         }
                     }
                     if ui.button("Capture").clicked() {
@@ -349,19 +358,38 @@ impl EditorApp {
                 });
             });
 
+            if undo_pressed {
+                undo.undo(doc, registry);
+                sync_after_edit(doc, runtime, error_toast);
+            }
+            if redo_pressed {
+                undo.redo(doc, registry);
+                sync_after_edit(doc, runtime, error_toast);
+            }
+            if save_pressed {
+                save_doc(path_field, doc, error_toast);
+            }
+            if open_pressed {
+                open_doc(path_field, doc, undo, runtime, error_toast);
+            }
+
             egui::Panel::left("inspector")
                 .resizable(true)
                 .default_size(280.0)
                 .show(ui, |ui| {
                     if let Some((node, key, value)) = inspector::inspector_ui(ui, doc, registry, canvas.selected) {
-                        match inspector::set_param(doc, registry, node, &key, value) {
-                            Ok(()) => {
-                                if let Err(e) = runtime.sync(doc) {
-                                    *error_toast = Some(format!("sync: {e}"));
-                                }
-                            }
-                            Err(e) => *error_toast = Some(e.to_string()),
-                        }
+                        let old: Option<ParamValue> = doc
+                            .nodes
+                            .iter()
+                            .find(|n| n.id == node)
+                            .and_then(|n| n.params.get(&key).cloned());
+                        let cmd = Command::SetParam {
+                            node,
+                            key: key.clone(),
+                            old,
+                            new: value,
+                        };
+                        apply_cmd(undo, doc, registry, runtime, cmd, error_toast);
                     }
                 });
 
@@ -401,18 +429,15 @@ impl EditorApp {
                 if let Some(err) = outcome.error {
                     *error_toast = Some(err);
                 }
-                if outcome.changed {
-                    if let Err(e) = runtime.sync(doc) {
-                        *error_toast = Some(format!("sync: {e}"));
-                    }
+                for cmd in outcome.commands {
+                    apply_cmd(undo, doc, registry, runtime, cmd, error_toast);
                 }
                 if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
                     if let Some(sel) = canvas.selected {
-                        canvas::delete_node(doc, sel);
-                        canvas.selected = None;
-                        if let Err(e) = runtime.sync(doc) {
-                            *error_toast = Some(format!("sync: {e}"));
+                        if let Some(cmd) = canvas::delete_node_command(doc, sel) {
+                            apply_cmd(undo, doc, registry, runtime, cmd, error_toast);
                         }
+                        canvas.selected = None;
                     }
                 }
             });
@@ -485,6 +510,56 @@ impl EditorApp {
         }
         textures_delta.clear();
         window.request_redraw();
+    }
+}
+
+fn save_doc(path: &str, doc: &Document, error_toast: &mut Option<String>) {
+    let p = PathBuf::from(path);
+    match doc.save(&p) {
+        Ok(()) => *error_toast = None,
+        Err(e) => *error_toast = Some(format!("save: {e}")),
+    }
+}
+
+fn open_doc(
+    path: &str,
+    doc: &mut Document,
+    undo: &mut UndoStack,
+    runtime: &mut GraphRuntime,
+    error_toast: &mut Option<String>,
+) {
+    let p = PathBuf::from(path);
+    match Document::load(&p) {
+        Ok(loaded) => {
+            *doc = loaded;
+            undo.clear();
+            if let Err(e) = runtime.sync(doc) {
+                *error_toast = Some(format!("sync: {e}"));
+            } else {
+                *error_toast = None;
+            }
+        }
+        Err(e) => *error_toast = Some(format!("load: {e}")),
+    }
+}
+
+fn sync_after_edit(doc: &Document, runtime: &mut GraphRuntime, error_toast: &mut Option<String>) {
+    if let Err(e) = runtime.sync(doc) {
+        *error_toast = Some(format!("sync: {e}"));
+    }
+}
+
+fn apply_cmd(
+    undo: &mut UndoStack,
+    doc: &mut Document,
+    registry: &NodeRegistry,
+    runtime: &mut GraphRuntime,
+    cmd: Command,
+    error_toast: &mut Option<String>,
+) {
+    match undo.apply(doc, registry, cmd) {
+        Ok(()) => sync_after_edit(doc, runtime, error_toast),
+        Err(e) => *error_toast = Some(e.to_string()),
     }
 }
 
