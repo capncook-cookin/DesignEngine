@@ -45,6 +45,8 @@ pub struct EditorApp {
     perform: PerformState,
     reload: HotReloadState,
     shader_set: Option<ShaderSet>,
+    shader_hashes: Vec<(String, u64)>,
+    start_perform: bool,
     start: Instant,
     pending_capture: bool,
     error_toast: Option<String>,
@@ -67,7 +69,7 @@ impl wgpu::rwh::HasDisplayHandle for WindowHandleOwner {
 }
 
 impl EditorApp {
-    pub fn new(graph_path: Option<PathBuf>) -> Self {
+    pub fn new(graph_path: Option<PathBuf>, start_perform: bool) -> Self {
         let mut registry = NodeRegistry::new();
         if let Err(e) = register_core_ops(&mut registry) {
             eprintln!("failed to register core ops: {e}");
@@ -115,6 +117,8 @@ impl EditorApp {
             perform: PerformState::new(),
             reload: HotReloadState::new(),
             shader_set: None,
+            shader_hashes: Vec::new(),
+            start_perform,
             start: Instant::now(),
             pending_capture: false,
             error_toast: None,
@@ -237,6 +241,9 @@ impl EditorApp {
         self.runtime = runtime;
         self.viewer = viewer;
         self.shader_set = shader_set;
+        if let Some(set) = self.shader_set.as_ref() {
+            self.shader_hashes = set.hashes();
+        }
         self.gpu = Some(gpu);
         self.egui_renderer = Some(egui_renderer);
         self.egui_state = Some(egui_state);
@@ -253,12 +260,18 @@ impl EditorApp {
         let (Some(set), Some(gpu)) = (self.shader_set.as_mut(), self.gpu.as_ref()) else {
             return;
         };
+        set.reload_changed(gpu.device());
+        let hashes = set.hashes();
         let errs: Vec<String> = set
-            .reload_changed(gpu.device())
+            .errors()
             .into_iter()
             .map(|e| format!("{}: {}", e.name, e.message))
             .collect();
         self.reload.record(errs);
+        if hashes != self.shader_hashes {
+            self.shader_hashes = hashes;
+            self.runtime.invalidate_all();
+        }
     }
 
     fn set_perform(&mut self, on: bool) {
@@ -290,6 +303,7 @@ impl EditorApp {
             last_frame,
             pending_capture,
             error_toast,
+            start,
             ..
         } = self;
         let (Some(surface), Some(config), Some(gpu)) = (surface.as_ref(), surface_config.as_ref(), gpu.as_ref()) else {
@@ -308,18 +322,45 @@ impl EditorApp {
         let view_tex = surface_frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        run_engine_frame_parts(
+        let painted = run_engine_frame_parts(
             runtime,
             doc,
             PresentTarget {
-                view: view_tex,
+                view: view_tex.clone(),
                 format: config.format,
             },
             frame_id,
             last_frame,
+            &start,
             pending_capture,
             error_toast,
         );
+        if !painted {
+            let mut encoder = gpu
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("perform clear"),
+                });
+            {
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("perform clear pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view_tex,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            gpu.queue().submit([encoder.finish()]);
+        }
         gpu.queue().present(surface_frame);
         window.request_redraw();
     }
@@ -336,6 +377,7 @@ impl EditorApp {
                 target,
                 &mut self.frame_id,
                 &mut self.last_frame,
+                &self.start,
                 &mut self.pending_capture,
                 &mut self.error_toast,
             );
@@ -407,7 +449,7 @@ impl EditorApp {
                         save_doc(path_field, doc, error_toast);
                     }
                     if ui.button("Load").clicked() {
-                        open_doc(path_field, doc, undo, runtime, error_toast);
+                        open_doc(path_field, doc, registry, undo, runtime, error_toast);
                     }
                     if ui.button("Undo").clicked() {
                         undo.undo(doc, registry);
@@ -459,7 +501,7 @@ impl EditorApp {
                 save_doc(path_field, doc, error_toast);
             }
             if open_pressed {
-                open_doc(path_field, doc, undo, runtime, error_toast);
+                open_doc(path_field, doc, registry, undo, runtime, error_toast);
             }
 
             egui::Panel::left("inspector")
@@ -617,38 +659,67 @@ fn run_engine_frame_parts(
     target: PresentTarget,
     frame_id: &mut u64,
     last_frame: &mut Instant,
+    start: &Instant,
     pending_capture: &mut bool,
     error_toast: &mut Option<String>,
-) {
-    let output = doc
-        .nodes
-        .iter()
-        .find(|n| n.kind == "core.output")
-        .map(|n| n.id);
-    let Some(out_id) = output else {
-        return;
-    };
+) -> bool {
     let now = Instant::now();
     let delta = now.duration_since(*last_frame).as_secs_f64();
     *last_frame = now;
     *frame_id += 1;
     let frame = FrameContext {
         frame_id: *frame_id,
-        presentation_time_sec: now.elapsed().as_secs_f64(),
+        presentation_time_sec: start.elapsed().as_secs_f64(),
         delta_sec: delta,
     };
     runtime.begin_frame(&frame);
-    let mut sink = SinkCtx {
-        present: Some(target),
-    };
-    if let Err(e) = runtime.request_sink(out_id, &frame, &mut sink) {
-        *error_toast = Some(format!("cook: {e}"));
-    } else if *pending_capture {
-        if let Err(e) = runtime.trigger_capture(out_id) {
-            *error_toast = Some(format!("capture: {e}"));
+    let mut painted = false;
+    if let Some(out_id) = doc
+        .nodes
+        .iter()
+        .find(|n| n.kind == "core.output")
+        .map(|n| n.id)
+    {
+        let mut sink = SinkCtx {
+            present: Some(target),
+        };
+        match runtime.request_sink(out_id, &frame, &mut sink) {
+            Ok(()) => {
+                *error_toast = None;
+                painted = true;
+            }
+            Err(e) => *error_toast = Some(format!("cook: {e}")),
         }
-        *pending_capture = false;
     }
+    if *pending_capture {
+        let capture_ids: Vec<NodeId> = doc
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "core.capture")
+            .map(|n| n.id)
+            .collect();
+        if capture_ids.is_empty() {
+            *pending_capture = false;
+        } else {
+            let mut ok = true;
+            for cid in capture_ids {
+                let mut sink = SinkCtx::new();
+                if let Err(e) = runtime.trigger_capture(cid) {
+                    *error_toast = Some(format!("capture: {e}"));
+                    ok = false;
+                    continue;
+                }
+                if let Err(e) = runtime.request_sink(cid, &frame, &mut sink) {
+                    *error_toast = Some(format!("capture: {e}"));
+                    ok = false;
+                }
+            }
+            if ok {
+                *pending_capture = false;
+            }
+        }
+    }
+    painted
 }
 
 fn save_doc(path: &str, doc: &Document, error_toast: &mut Option<String>) {
@@ -662,6 +733,7 @@ fn save_doc(path: &str, doc: &Document, error_toast: &mut Option<String>) {
 fn open_doc(
     path: &str,
     doc: &mut Document,
+    registry: &NodeRegistry,
     undo: &mut UndoStack,
     runtime: &mut GraphRuntime,
     error_toast: &mut Option<String>,
@@ -669,13 +741,21 @@ fn open_doc(
     let p = PathBuf::from(path);
     match Document::load(&p) {
         Ok(loaded) => {
-            *doc = loaded;
-            undo.clear();
-            if let Err(e) = runtime.sync(doc) {
-                *error_toast = Some(format!("sync: {e}"));
-            } else {
-                *error_toast = None;
+            if let Err(e) = loaded.validate(registry) {
+                *error_toast = Some(format!("load: invalid graph: {e}"));
+                return;
             }
+            let previous = doc.clone();
+            *doc = loaded;
+            if let Err(e) = runtime.sync(doc) {
+                *doc = previous;
+                let _ = runtime.sync(doc);
+                *error_toast = Some(format!("sync: {e}"));
+                return;
+            }
+            runtime.reset_all();
+            undo.clear();
+            *error_toast = None;
         }
         Err(e) => *error_toast = Some(format!("load: {e}")),
     }
@@ -705,6 +785,9 @@ impl ApplicationHandler for EditorApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             self.init_graphics(event_loop);
+            if self.start_perform && self.window.is_some() {
+                self.set_perform(true);
+            }
         }
     }
 

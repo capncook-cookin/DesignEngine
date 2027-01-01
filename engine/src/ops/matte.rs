@@ -97,6 +97,11 @@ pub struct MatteNode {
     prev_matte: Option<TextureHandle>,
     dummy_prev: Option<TextureHandle>,
     last_error: Option<String>,
+    custom_backend: bool,
+    loaded_model_path: Option<String>,
+    model_failed: Option<(String, String)>,
+    in_flight_age: u32,
+    last_failed_job: Option<u64>,
 }
 
 impl Default for MatteNode {
@@ -119,12 +124,18 @@ impl MatteNode {
             prev_matte: None,
             dummy_prev: None,
             last_error: None,
+            custom_backend: false,
+            loaded_model_path: None,
+            model_failed: None,
+            in_flight_age: 0,
+            last_failed_job: None,
         }
     }
 
     pub fn with_backend(backend: Box<dyn InferenceBackend>) -> Self {
         let mut n = Self::new();
         n.worker = Some(InferenceWorker::spawn(backend));
+        n.custom_backend = true;
         n
     }
 
@@ -495,6 +506,15 @@ impl Node for MatteNode {
         self.prev_matte = None;
         self.submitted_in_flight = None;
         self.last_source_dims = None;
+        self.last_resolution = 0;
+        self.in_flight_age = 0;
+        self.last_failed_job = None;
+        self.last_error = None;
+        if !self.custom_backend {
+            self.worker = None;
+            self.loaded_model_path = None;
+            self.model_failed = None;
+        }
     }
 
     fn cook(&mut self, ctx: &mut NodeCookCtx<'_>) -> Result<Outputs, CookError> {
@@ -518,17 +538,40 @@ impl Node for MatteNode {
             self.pairing.clear();
             self.prev_matte = None;
             self.submitted_in_flight = None;
+            self.in_flight_age = 0;
+            self.last_failed_job = None;
             self.last_source_dims = Some((src_w, src_h));
             self.last_resolution = resolution;
         }
 
-        if self.worker.is_none() {
+        if !self.custom_backend {
             if model_path.trim().is_empty() {
                 return Err(CookError::Error("core.matte: model_path is empty".into()));
             }
-            let backend = load_ort_backend(Path::new(&model_path), OrtProvider::DirectMl)
-                .map_err(|e| CookError::Error(format!("core.matte model load: {e}")))?;
-            self.worker = Some(InferenceWorker::spawn(backend));
+            if self.loaded_model_path.as_deref() != Some(model_path.as_str()) {
+                let prev_fail = self.model_failed.clone();
+                self.reset();
+                if let Some((bad_path, msg)) = prev_fail {
+                    if bad_path == model_path {
+                        self.model_failed = Some((bad_path, msg.clone()));
+                        return Err(CookError::Error(msg));
+                    }
+                }
+                match load_ort_backend(Path::new(&model_path), OrtProvider::DirectMl) {
+                    Ok(backend) => {
+                        self.worker = Some(InferenceWorker::spawn(backend));
+                        self.loaded_model_path = Some(model_path.clone());
+                        self.model_failed = None;
+                    }
+                    Err(e) => {
+                        let msg = format!("core.matte model load: {e}");
+                        self.model_failed = Some((model_path.clone(), msg.clone()));
+                        return Err(CookError::Error(msg));
+                    }
+                }
+            }
+        } else if self.worker.is_none() {
+            return Err(CookError::Error("core.matte: backend missing".into()));
         }
 
         let gpu: &GpuContext = ctx
@@ -545,24 +588,58 @@ impl Node for MatteNode {
         }
         for (res, failed_id) in results {
             match res {
-                Ok((id, mask)) => {
-                    self.handle_mask_result(gpu, ctx.params, id, &mask)?;
-                }
-                Err(e) => {
-                    if let Some(fid) = failed_id {
-                        if self.pairing.in_flight_id() == Some(fid) {
+                Ok((id, mask)) => match self.handle_mask_result(gpu, ctx.params, id, &mask) {
+                    Ok(_) => {
+                        self.last_error = None;
+                        self.last_failed_job = None;
+                        self.in_flight_age = 0;
+                    }
+                    Err(e) => {
+                        if self.pairing.in_flight_id() == Some(id) {
                             self.pairing.abort_in_flight();
                             self.submitted_in_flight = None;
                         }
+                        self.in_flight_age = 0;
+                        self.last_failed_job = Some(id);
+                        self.last_error = Some(e.to_string());
+                        return Err(e);
                     }
-                    self.last_error = Some(format!("matte inference failed: {e}"));
+                },
+                Err(e) => {
+                    let fid = failed_id.or(self.pairing.in_flight_id());
+                    if let Some(fid_v) = fid {
+                        if self.pairing.in_flight_id() == Some(fid_v) {
+                            self.pairing.abort_in_flight();
+                            self.submitted_in_flight = None;
+                        }
+                        self.last_failed_job = Some(fid_v);
+                    }
+                    self.in_flight_age = 0;
+                    let msg = format!("matte inference failed: {e}");
+                    self.last_error = Some(msg.clone());
+                    return Err(CookError::Error(msg));
                 }
+            }
+        }
+
+        if let (Some(inf), Some(sub)) = (self.pairing.in_flight_id(), self.submitted_in_flight) {
+            if inf == sub {
+                self.in_flight_age += 1;
+                if self.in_flight_age > 60 {
+                    self.pairing.abort_in_flight();
+                    self.submitted_in_flight = None;
+                    self.in_flight_age = 0;
+                    self.last_failed_job = Some(inf);
+                    self.last_error = Some("matte inference stalled".into());
+                }
+            } else {
+                self.in_flight_age = 0;
             }
         }
 
         self.pairing.offer(sid, input.handle.clone());
         if let Some(jid) = self.pairing.begin_job() {
-            if self.submitted_in_flight != Some(jid) {
+            if self.submitted_in_flight != Some(jid) && self.last_failed_job != Some(jid) {
                 let pinned = self
                     .pairing
                     .in_flight_value()

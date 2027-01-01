@@ -34,6 +34,8 @@ pub struct CameraNode {
     cached: Option<TextureRef>,
     last_uploaded_id: Option<u64>,
     opened_params: Option<(u32, u32, u32)>,
+    id_base: u64,
+    max_raw_id: u64,
 }
 
 impl CameraNode {
@@ -50,6 +52,8 @@ impl Node for CameraNode {
         if let Some(mut s) = self.stream.take() {
             s.shutdown();
         }
+        self.id_base = self.id_base.saturating_add(self.max_raw_id);
+        self.max_raw_id = 0;
         self.cached = None;
         self.last_uploaded_id = None;
         self.opened_params = None;
@@ -70,6 +74,21 @@ impl Node for CameraNode {
 
         if self.opened_params.is_some_and(|old| old != key) {
             self.reset();
+        }
+
+        if let Some(stream) = self.stream.as_ref() {
+            if stream.is_closed() {
+                let msg = format!(
+                    "camera closed: {}",
+                    stream.status_error().unwrap_or_default()
+                );
+                if let Some(mut s) = self.stream.take() {
+                    s.shutdown();
+                }
+                self.cached = None;
+                self.opened_params = None;
+                return Err(CookError::Error(msg));
+            }
         }
 
         if self.stream.is_none() {
@@ -115,24 +134,20 @@ impl Node for CameraNode {
             let handle = gpu
                 .upload_rgba8(desc, &raw.rgba8)
                 .map_err(|e| CookError::Error(format!("camera: upload failed: {e}")))?;
+            let exposed_id = self.id_base + id;
+            if id > self.max_raw_id {
+                self.max_raw_id = id;
+            }
             let tref = TextureRef {
                 handle,
-                source_frame_id: Some(id),
+                source_frame_id: Some(exposed_id),
                 color_space: ColorSpace::Srgb,
             };
-            self.last_uploaded_id = Some(id);
+            self.last_uploaded_id = Some(exposed_id);
             self.cached = Some(tref.clone());
             return Ok(vec![Value::Texture(tref)]);
         }
 
-        if let Some(stream) = &self.stream {
-            if stream.is_closed() {
-                return Err(CookError::Error(format!(
-                    "camera closed: {}",
-                    stream.status_error().unwrap_or_default()
-                )));
-            }
-        }
         if let Some(cached) = &self.cached {
             return Ok(vec![Value::Texture(cached.clone())]);
         }

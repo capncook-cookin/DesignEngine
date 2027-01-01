@@ -98,6 +98,35 @@ impl Node for FlakyNode {
     }
 }
 
+struct OnceFailNode {
+    failed: bool,
+}
+impl Node for OnceFailNode {
+    fn reset(&mut self) {
+        self.failed = false;
+    }
+    fn cook(&mut self, _ctx: &mut NodeCookCtx<'_>) -> Result<Outputs, CookError> {
+        if !self.failed {
+            self.failed = true;
+            return Err(CookError::Error("transient failure".into()));
+        }
+        Ok(vec![Value::Control(ControlValue::Scalar(5.0))])
+    }
+}
+
+struct CounterNode {
+    n: u32,
+}
+impl Node for CounterNode {
+    fn reset(&mut self) {
+        self.n = 0;
+    }
+    fn cook(&mut self, _ctx: &mut NodeCookCtx<'_>) -> Result<Outputs, CookError> {
+        self.n += 1;
+        Ok(vec![Value::Control(ControlValue::Scalar(self.n as f32))])
+    }
+}
+
 struct SinkNode(NodeId);
 impl Node for SinkNode {
     fn reset(&mut self) {
@@ -190,6 +219,28 @@ fn registry() -> NodeRegistry {
         }]),
         time_dependent: false,
         factory: |id| Box::new(FlakyNode(id)),
+    })
+    .unwrap();
+    r.register(NodeSpec {
+        kind: "test.oncefail".into(),
+        version: 1,
+        display_name: "OnceFail".into(),
+        inputs: vec![],
+        outputs: control_out(),
+        params: ParamSchema::new(vec![]),
+        time_dependent: false,
+        factory: |_| Box::new(OnceFailNode { failed: false }),
+    })
+    .unwrap();
+    r.register(NodeSpec {
+        kind: "test.counter".into(),
+        version: 1,
+        display_name: "Counter".into(),
+        inputs: vec![],
+        outputs: control_out(),
+        params: ParamSchema::new(vec![]),
+        time_dependent: false,
+        factory: |_| Box::new(CounterNode { n: 0 }),
     })
     .unwrap();
     r.register(NodeSpec {
@@ -409,4 +460,62 @@ fn sink_pulls_input_and_consumes_capture_trigger_once() {
     assert_eq!(last_capture(), Some(false));
 
     assert!(rt.trigger_capture(NodeId(99)).is_err());
+}
+
+#[test]
+fn non_dependent_error_retries_until_fixed_without_param_change() {
+    let doc = Document {
+        format_version: 1,
+        nodes: vec![node(1, "test.oncefail")],
+        wires: vec![],
+    };
+    let mut rt = GraphRuntime::new(Arc::new(registry()), None);
+    rt.sync(&doc).unwrap();
+    let f = frame(1);
+    rt.begin_frame(&f);
+    assert!(rt.request_output(NodeId(1), "out", &f).is_err());
+    assert!(rt.node_error(NodeId(1)).is_some());
+    let val = rt
+        .request_output(NodeId(1), "out", &f)
+        .expect("second pull in same frame must retry and succeed");
+    assert!(matches!(val, Value::Control(ControlValue::Scalar(x)) if x == 5.0));
+    assert!(rt.node_error(NodeId(1)).is_none());
+}
+
+#[test]
+fn invalidate_all_recooks_cached_non_dependent_nodes() {
+    let doc = Document {
+        format_version: 1,
+        nodes: vec![node(1, "test.counter")],
+        wires: vec![],
+    };
+    let mut rt = GraphRuntime::new(Arc::new(registry()), None);
+    rt.sync(&doc).unwrap();
+    let f = frame(1);
+    rt.begin_frame(&f);
+    let v1 = rt.request_output(NodeId(1), "out", &f).unwrap();
+    assert!(matches!(v1, Value::Control(ControlValue::Scalar(x)) if x == 1.0));
+    let v1c = rt.request_output(NodeId(1), "out", &f).unwrap();
+    assert!(matches!(v1c, Value::Control(ControlValue::Scalar(x)) if x == 1.0), "cached");
+    rt.invalidate_all();
+    let v2 = rt.request_output(NodeId(1), "out", &f).unwrap();
+    assert!(matches!(v2, Value::Control(ControlValue::Scalar(x)) if x == 2.0), "recooked after invalidate");
+}
+
+#[test]
+fn reset_all_resets_node_state_and_cache() {
+    let doc = Document {
+        format_version: 1,
+        nodes: vec![node(1, "test.counter")],
+        wires: vec![],
+    };
+    let mut rt = GraphRuntime::new(Arc::new(registry()), None);
+    rt.sync(&doc).unwrap();
+    let f = frame(1);
+    rt.begin_frame(&f);
+    rt.request_output(NodeId(1), "out", &f).unwrap();
+    rt.request_output(NodeId(1), "out", &f).unwrap();
+    rt.reset_all();
+    let v = rt.request_output(NodeId(1), "out", &f).unwrap();
+    assert!(matches!(v, Value::Control(ControlValue::Scalar(x)) if x == 1.0), "state reset to fresh node");
 }

@@ -87,6 +87,16 @@ impl<M> ReloadState<M> {
         errs.sort_by(|a, b| a.name.cmp(&b.name));
         errs
     }
+
+    pub fn hashes(&self) -> Vec<(String, u64)> {
+        let mut out: Vec<(String, u64)> = self
+            .hashes
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
 }
 
 pub fn reload_with<M, F: FnMut(&str) -> Result<M, String>>(
@@ -206,10 +216,70 @@ impl ShaderSet {
         self.state.errors()
     }
 
+    pub fn hashes(&self) -> Vec<(String, u64)> {
+        self.state.hashes()
+    }
+
     pub fn reload_changed(&mut self, device: &wgpu::Device) -> Vec<ShaderError> {
         let dir = self.dir.clone();
         reload_with(&mut self.state, &dir, |source| {
             compile_wgsl(device, "reloaded shader", source)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use std::time::Duration;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("de_shader_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_compile(src: &str) -> Result<u64, String> {
+        if src.contains("BAD") {
+            Err("syntax error: BAD".to_string())
+        } else {
+            Ok(hash_source(src))
+        }
+    }
+
+    #[test]
+    fn hashes_snapshot_is_sorted_and_tracks_changes() {
+        let dir = temp_dir("hashes");
+        fs::write(dir.join("a.wgsl"), "fn a() {}").unwrap();
+        fs::write(dir.join("b.wgsl"), "fn b() {}").unwrap();
+        let mut st: ReloadState<u64> = ReloadState::new();
+        reload_with(&mut st, &dir, fake_compile);
+        let h1 = st.hashes();
+        assert_eq!(h1.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+        fs::write(dir.join("a.wgsl"), "fn a() { /* changed */ }").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        reload_with(&mut st, &dir, fake_compile);
+        let h2 = st.hashes();
+        assert_ne!(h1, h2, "hash snapshot must change after successful reload");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn errors_retained_across_unchanged_poll() {
+        let dir = temp_dir("errors");
+        fs::write(dir.join("a.wgsl"), "BAD").unwrap();
+        let mut st: ReloadState<u64> = ReloadState::new();
+        let first = reload_with(&mut st, &dir, fake_compile);
+        assert_eq!(first.len(), 1);
+        let second = reload_with(&mut st, &dir, fake_compile);
+        assert!(second.is_empty(), "no newly changed files on second poll");
+        assert_eq!(st.errors().len(), 1, "errors must persist until fixed");
+        fs::write(dir.join("a.wgsl"), "fn ok() {}").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        reload_with(&mut st, &dir, fake_compile);
+        assert!(st.errors().is_empty(), "errors clear after successful compile");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

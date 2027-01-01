@@ -381,6 +381,31 @@ impl GraphRuntime {
         Ok(())
     }
 
+    /// Clears all cached outputs/errors and bumps param versions so every node recooks
+    /// on its next pull (used after external resources like shader files change).
+    /// Node state (feedback, pairing, camera streams) is preserved.
+    pub fn invalidate_all(&mut self) {
+        for rt in self.nodes.values_mut() {
+            rt.clear_cache();
+            rt.node_error = None;
+            rt.last_input_sig = None;
+            rt.param_version += 1;
+        }
+        self.recompute_cached_texture_bytes();
+    }
+
+    /// Calls `Node::reset` on every node and clears caches (used after loading a new document).
+    pub fn reset_all(&mut self) {
+        for rt in self.nodes.values_mut() {
+            rt.node.reset();
+            rt.clear_cache();
+            rt.node_error = None;
+            rt.last_input_sig = None;
+            rt.param_version += 1;
+        }
+        self.recompute_cached_texture_bytes();
+    }
+
     pub fn reset_node(&mut self, node: NodeId) {
         if !self.nodes.contains_key(&node) {
             return;
@@ -502,7 +527,6 @@ impl GraphRuntime {
         if let Some(err) = first_err {
             let rt = self.nodes.get_mut(&node).unwrap();
             rt.output_versions = versions;
-            rt.cached_error = Some((key, err.clone()));
             rt.last_cook_key = None;
             rt.cached_outputs = None;
             rt.node_error = Some(err.to_string());
@@ -547,7 +571,6 @@ impl GraphRuntime {
                         "node {} bypass: no input matching port {port}",
                         node.0
                     ));
-                    rt.cached_error = Some((key, err.clone()));
                     rt.last_cook_key = None;
                     rt.cached_outputs = None;
                     rt.node_error = Some(err.to_string());
@@ -558,11 +581,6 @@ impl GraphRuntime {
         } else {
             {
                 let rt = self.nodes.get_mut(&node).unwrap();
-                if let Some((k, e)) = &rt.cached_error {
-                    if *k == key {
-                        return Err(e.clone());
-                    }
-                }
                 if rt.last_cook_key.as_ref() == Some(&key) {
                     if let Some(outs) = &rt.cached_outputs {
                         if let Some(v) = outs.get(port_idx) {
@@ -625,7 +643,6 @@ impl GraphRuntime {
                     ));
                     let rt = self.nodes.get_mut(&node).unwrap();
                     rt.output_versions = versions;
-                    rt.cached_error = Some((key, err.clone()));
                     rt.last_cook_key = None;
                     rt.cached_outputs = None;
                     rt.node_error = Some(err.to_string());
@@ -636,7 +653,6 @@ impl GraphRuntime {
                 Err(e) => {
                     let rt = self.nodes.get_mut(&node).unwrap();
                     rt.output_versions = versions;
-                    rt.cached_error = Some((key, e.clone()));
                     rt.last_cook_key = None;
                     rt.cached_outputs = None;
                     rt.node_error = Some(e.to_string());

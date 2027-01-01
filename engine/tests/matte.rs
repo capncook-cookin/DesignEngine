@@ -62,6 +62,54 @@ impl InferenceBackend for GateBackend {
     }
 }
 
+struct EmptyMaskOnceBackend {
+    calls: Arc<AtomicU32>,
+}
+impl InferenceBackend for EmptyMaskOnceBackend {
+    fn infer(
+        &mut self,
+        _input: &[f32],
+        width: u32,
+        height: u32,
+    ) -> Result<MaskOutput, InferenceError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            return Ok(MaskOutput {
+                width: 0,
+                height: 0,
+                data: vec![],
+            });
+        }
+        Ok(MaskOutput {
+            width,
+            height,
+            data: vec![0.5; (width * height) as usize],
+        })
+    }
+}
+
+struct FailOnceBackend {
+    calls: Arc<AtomicU32>,
+}
+impl InferenceBackend for FailOnceBackend {
+    fn infer(
+        &mut self,
+        _input: &[f32],
+        width: u32,
+        height: u32,
+    ) -> Result<MaskOutput, InferenceError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            return Err(InferenceError::Run("boom".into()));
+        }
+        Ok(MaskOutput {
+            width,
+            height,
+            data: vec![0.5; (width * height) as usize],
+        })
+    }
+}
+
 struct ValueMaskBackend {
     value_bits: Arc<AtomicU32>,
 }
@@ -512,4 +560,83 @@ fn inference_input_readback_is_model_resolution() {
     assert!(matches!(res, Err(CookError::NotReady)));
     let (_, rb) = gpu.take_io_counters();
     assert_eq!(rb, 256 * 256 * 4, "only model-resolution readback allowed, got {rb} bytes");
+}
+
+#[test]
+fn post_inference_gpu_error_does_not_wedge_pairing() {
+    let Some(mut gpu) = gpu_or_skip() else { return };
+    let calls = Arc::new(AtomicU32::new(0));
+    let mut node = MatteNode::with_backend(Box::new(EmptyMaskOnceBackend {
+        calls: calls.clone(),
+    }));
+    let p = params(&[("resolution", ParamValue::Int(64))]);
+    let src = solid(&gpu, 64, 64, [100, 100, 100, 255]);
+
+    let mut saw_err = false;
+    let mut saw_ok = false;
+    for fid in 1..40u64 {
+        match call_cook(&mut node, &mut gpu, &p, &src, fid, fid) {
+            Err(CookError::NotReady) => thread::sleep(Duration::from_millis(2)),
+            Err(_) => {
+                saw_err = true;
+                thread::sleep(Duration::from_millis(2));
+            }
+            Ok(outs) => {
+                out_texs(&outs);
+                saw_ok = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_err, "empty mask from backend must surface an error");
+    assert!(saw_ok, "matte must recover and complete a later frame (not wedge)");
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+}
+
+#[test]
+fn inference_worker_failure_surfaces_error_and_recovers() {
+    let Some(mut gpu) = gpu_or_skip() else { return };
+    let calls = Arc::new(AtomicU32::new(0));
+    let mut node = MatteNode::with_backend(Box::new(FailOnceBackend {
+        calls: calls.clone(),
+    }));
+    let p = params(&[("resolution", ParamValue::Int(64))]);
+    let src = solid(&gpu, 64, 64, [100, 100, 100, 255]);
+
+    let mut saw_err = false;
+    let mut saw_ok = false;
+    for fid in 1..40u64 {
+        match call_cook(&mut node, &mut gpu, &p, &src, fid, fid) {
+            Err(CookError::NotReady) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => {
+                saw_err = true;
+                assert!(e.to_string().contains("boom") || e.to_string().contains("inference"), "error should mention inference failure: {e}");
+                thread::sleep(Duration::from_millis(2));
+            }
+            Ok(outs) => {
+                out_texs(&outs);
+                saw_ok = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_err, "worker inference failure must propagate as node error");
+    assert!(saw_ok, "matte must recover after inference failure");
+}
+
+#[test]
+fn stalled_inference_aborts_in_flight_after_timeout() {
+    let Some(mut gpu) = gpu_or_skip() else { return };
+    let gate = Gate::new(false);
+    let mut node = MatteNode::with_backend(Box::new(GateBackend {
+        gate: gate.clone(),
+        val: 1.0,
+    }));
+    let p = params(&[("resolution", ParamValue::Int(64))]);
+    let src = solid(&gpu, 64, 64, [100, 100, 100, 255]);
+    for fid in 1..=70u64 {
+        let _ = call_cook(&mut node, &mut gpu, &p, &src, fid, fid);
+    }
+    assert_ne!(node.in_flight_id(), Some(1), "stalled in-flight job must be aborted and replaced");
+    gate.open();
 }

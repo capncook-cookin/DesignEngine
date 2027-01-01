@@ -3,7 +3,7 @@
 Reference graph for the L1 2D/photobooth profile. **No assets or models are bundled** — bring your own:
 
 - `examples/photobooth/assets/cover.png` — background image (any PNG/JPEG you have rights to use).
-- `examples/photobooth/models/matting.onnx` — ONNX portrait-matting model you are licensed to use (input: RGB float32 NCHW `1x3xHxW` or `1xHxWx3` as your model expects; output: single-channel mask in `[0,1]`). The engine loads it through the ORT adapter with DirectML (Dynamic-Linking `onnxruntime` DLL required next to the executable or on PATH; CPU provider available as fallback via code).
+- `examples/photobooth/models/matting.onnx` — ONNX portrait-matting model you are licensed to use (RGB float32 input at model resolution; single-channel mask output in `[0,1]`). The engine loads it through the ORT adapter with DirectML: the `onnxruntime` DLL (DirectML build) must be discoverable next to the executable or on PATH. v0 uses the DirectML execution provider only.
 
 Graph layout:
 
@@ -22,7 +22,7 @@ From the repo root:
 cargo run -p editor -- --graph examples/photobooth/photobooth.dgraph --perform
 ```
 
-Or open in the editor without `--perform` to inspect/edit parameters.
+`--perform` starts directly in Perform Mode (fullscreen, no UI; press Esc to exit). Omit it to open the editor with canvas/inspector/viewer.
 
 ## Expected behavior when assets are missing
 
@@ -30,4 +30,4 @@ Or open in the editor without `--perform` to inspect/edit parameters.
 - Missing model: `core.matte` reports a node error (`ModelLoad`); graph keeps rendering the last valid frame where possible.
 - Missing cover image: `core.image` reports a node error; composite shows foreground over last valid/blank background.
 
-Put real files in place and press **Reload**/reopen; errors clear once the files load.
+Put real files in place and press **Load** in the toolbar (or restart with the same `--graph`); errors clear once the files load.
