@@ -35,10 +35,18 @@ fn env_model_smoke() {
         Ok("cpu") => OrtProvider::Cpu,
         _ => OrtProvider::DirectMl,
     };
-    let mut backend = load_ort_backend(Path::new(&model_path), provider)
-        .expect("env model should load when specified");
-    let input = vec![0.5f32; 16 * 16 * 3];
-    let mask = backend.infer(&input, 16, 16).expect("infer should succeed");
+    let norm = match std::env::var("DESIGN_ENGINE_TEST_ONNX_NORM").as_deref() {
+        Ok("pm1") => design_engine::inference::ort_backend::InputNorm::Pm1,
+        _ => design_engine::inference::ort_backend::InputNorm::Unit,
+    };
+    let mut backend = design_engine::inference::ort_backend::load_ort_backend_with_norm(
+        Path::new(&model_path),
+        provider,
+        norm,
+    )
+    .expect("env model should load when specified");
+    let input = vec![0.5f32; 512 * 512 * 3];
+    let mask = backend.infer(&input, 512, 512).expect("infer should succeed");
     assert!(mask.width > 0 && mask.height > 0);
     assert_eq!(mask.data.len() as u64, mask.width as u64 * mask.height as u64);
     for v in &mask.data {

@@ -3,7 +3,9 @@
 Reference graph for the L1 2D/photobooth profile. **No assets or models are bundled** — bring your own (paths in the graph are relative to the repo root; run the editor from the repo root):
 
 - `examples/photobooth/assets/cover.png` — background image (any PNG/JPEG you have rights to use).
-- `examples/photobooth/models/matting.onnx` — ONNX portrait-matting model you are licensed to use (RGB float32 input at model resolution; single-channel mask output in `[0,1]`). The engine loads it through the ORT adapter with DirectML: the `onnxruntime` DLL (DirectML build) must be discoverable next to the executable or on PATH. v0 uses the DirectML execution provider only.
+- `examples/photobooth/models/matting.onnx` — ONNX portrait-matting model you are licensed to use (RGB float32 input at model resolution; single-channel mask output in `[0,1]`). The engine loads it through the ORT adapter with DirectML: `onnxruntime.dll` (DirectML build) + `DirectML.dll` must be discoverable next to the executable or via `ORT_DYLIB_PATH` / PATH. v0 uses the DirectML execution provider only.
+  - Known-good drop-in: MODNet — `Xenova/modnet` ONNX export (`onnx/model.onnx`, Apache-2.0), 512×512 input, normalization `(x-0.5)/0.5` → the graph sets `core.matte.input_norm = "pm1"`. Other models expecting raw `[0,1]` RGB use `input_norm = "unit"` (default).
+  - Local drop-in files (`examples/photobooth/models/*.onnx`, `examples/photobooth/assets/*`) are git-ignored and not committed.
 
 Graph layout:
 

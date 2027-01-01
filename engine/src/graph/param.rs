@@ -96,7 +96,8 @@ impl ParamSchema {
                     Ok(())
                 }
             }
-            (ParamType::Enum { choices }, ParamValue::Enum(v)) => {
+            (ParamType::Enum { choices }, ParamValue::Enum(v))
+            | (ParamType::Enum { choices }, ParamValue::Str(v)) => {
                 if choices.iter().any(|c| c == v) {
                     Ok(())
                 } else {
@@ -143,10 +144,14 @@ impl ParamValues {
         }
         let mut values = BTreeMap::new();
         for spec in schema.specs() {
-            let value = overrides
+            let mut value = overrides
                 .get(&spec.key)
                 .cloned()
                 .unwrap_or_else(|| spec.default.clone());
+            if let (ParamType::Enum { .. }, ParamValue::Str(s)) = (&spec.ty, &value) {
+                // Untagged JSON deserializes enum params as plain strings; coerce back.
+                value = ParamValue::Enum(s.clone());
+            }
             schema.validate(&spec.key, &value)?;
             values.insert(spec.key.clone(), value);
         }
@@ -356,6 +361,18 @@ mod tests {
             ParamValues::from_overrides(&s, &overrides),
             Err(ParamError::UnknownKey(_))
         ));
+    }
+
+    #[test]
+    fn enum_string_override_coerced_to_enum() {
+        let s = schema();
+        let mut overrides = BTreeMap::new();
+        overrides.insert("mode".to_string(), ParamValue::Str("b".into()));
+        let p = ParamValues::from_overrides(&s, &overrides).unwrap();
+        assert_eq!(p.get("mode"), Some(&ParamValue::Enum("b".into())));
+        assert_eq!(p.enum_str("mode").unwrap(), "b");
+        overrides.insert("mode".to_string(), ParamValue::Str("zzz".into()));
+        assert!(ParamValues::from_overrides(&s, &overrides).is_err());
     }
 
     #[test]

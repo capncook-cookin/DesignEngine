@@ -688,7 +688,13 @@ fn run_engine_frame_parts(
                 *error_toast = None;
                 painted = true;
             }
-            Err(e) => *error_toast = Some(format!("{e}")),
+            Err(e) => {
+                let msg = format!("{e}");
+                if error_toast.as_deref() != Some(msg.as_str()) {
+                    eprintln!("editor: cook error: {msg}");
+                }
+                *error_toast = Some(msg);
+            }
         }
     }
     if *pending_capture {

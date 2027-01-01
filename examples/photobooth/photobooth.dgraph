@@ -20,7 +20,8 @@
         "model_path": "examples/photobooth/models/matting.onnx",
         "resolution": 512,
         "decontamination": true,
-        "temporal_blend": 0.25
+        "temporal_blend": 0.25,
+        "input_norm": "pm1"
       },
       "bypass": false
     },

@@ -1,1 +1,3 @@
-/target
+/target/
+examples/photobooth/models/
+examples/photobooth/assets/

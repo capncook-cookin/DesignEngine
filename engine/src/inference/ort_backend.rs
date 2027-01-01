@@ -8,6 +8,20 @@ use crate::error::InferenceError;
 use crate::inference::{InferenceBackend, MaskOutput};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputNorm {
+    /// Raw RGB in [0, 1].
+    Unit,
+    /// RGB mapped to [-1, 1] as (x - 0.5) / 0.5 (MODNet and similar models).
+    Pm1,
+}
+
+impl Default for InputNorm {
+    fn default() -> Self {
+        InputNorm::Unit
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrtProvider {
     DirectMl,
     Cpu,
@@ -88,11 +102,20 @@ pub struct OrtBackend {
     nchw: bool,
     fixed_w: Option<u32>,
     fixed_h: Option<u32>,
+    norm: InputNorm,
 }
 
 pub fn load_ort_backend(
     model_path: &Path,
     provider: OrtProvider,
+) -> Result<Box<dyn InferenceBackend>, InferenceError> {
+    load_ort_backend_with_norm(model_path, provider, InputNorm::Unit)
+}
+
+pub fn load_ort_backend_with_norm(
+    model_path: &Path,
+    provider: OrtProvider,
+    norm: InputNorm,
 ) -> Result<Box<dyn InferenceBackend>, InferenceError> {
     let path_str = model_path.display().to_string();
     if !model_path.is_file() {
@@ -102,7 +125,7 @@ pub fn load_ort_backend(
         ));
     }
     let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        load_inner(model_path, provider)
+        load_inner(model_path, provider, norm)
     }));
     match inner {
         Ok(res) => res.map(|b| Box::new(b) as Box<dyn InferenceBackend>),
@@ -113,7 +136,7 @@ pub fn load_ort_backend(
     }
 }
 
-fn load_inner(model_path: &Path, provider: OrtProvider) -> Result<OrtBackend, InferenceError> {
+fn load_inner(model_path: &Path, provider: OrtProvider, norm: InputNorm) -> Result<OrtBackend, InferenceError> {
     let path_str = model_path.display().to_string();
     let env = ort_environment()?;
     let session = match provider {
@@ -188,6 +211,7 @@ fn load_inner(model_path: &Path, provider: OrtProvider) -> Result<OrtBackend, In
         nchw,
         fixed_w,
         fixed_h,
+        norm,
     })
 }
 
@@ -208,11 +232,17 @@ impl InferenceBackend for OrtBackend {
         let input_name = self.input_name.clone();
         let output_name = self.output_name.clone();
         let nchw = self.nchw;
+        let norm = self.norm;
         let tw = self.fixed_w.unwrap_or(width);
         let th = self.fixed_h.unwrap_or(height);
 
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let resized = resize_rgb_f32(input_rgb_f32, width, height, tw, th);
+            let mut resized = resize_rgb_f32(input_rgb_f32, width, height, tw, th);
+            if norm == InputNorm::Pm1 {
+                for v in &mut resized {
+                    *v = (*v - 0.5) / 0.5;
+                }
+            }
             let data = if nchw {
                 let plane = (tw * th) as usize;
                 let mut chw = vec![0.0f32; plane * 3];

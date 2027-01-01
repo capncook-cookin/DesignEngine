@@ -11,9 +11,8 @@ use crate::graph::node::{Node, NodeCookCtx, NodeSpec, Outputs, PortSpec};
 use crate::graph::pairing::PairingState;
 use crate::graph::param::{ParamSchema, ParamSpec, ParamType, ParamValue, ParamValues};
 use crate::graph::value::{ColorSpace, PortType, TextureRef, Value};
-use crate::inference::{
-    InferenceBackend, InferenceWorker, MaskOutput, OrtProvider, load_ort_backend,
-};
+use crate::inference::ort_backend::{InputNorm, load_ort_backend_with_norm};
+use crate::inference::{InferenceBackend, InferenceWorker, MaskOutput, OrtProvider};
 use crate::ops::{float_param, input_texture};
 
 #[repr(C)]
@@ -79,6 +78,14 @@ pub fn spec() -> NodeSpec {
                 default: ParamValue::Bool(true),
             },
             float_param("temporal_blend", 0.25, 0.0, 1.0, 0.01),
+            ParamSpec {
+                key: "input_norm".into(),
+                label: "Input Norm".into(),
+                ty: ParamType::Enum {
+                    choices: vec!["unit".into(), "pm1".into()],
+                },
+                default: ParamValue::Enum("unit".into()),
+            },
         ]),
         time_dependent: true,
         factory: |_| Box::new(MatteNode::default()),
@@ -557,7 +564,11 @@ impl Node for MatteNode {
                         return Err(CookError::Error(msg));
                     }
                 }
-                match load_ort_backend(Path::new(&model_path), OrtProvider::DirectMl) {
+                let norm = match ctx.params.str("input_norm").unwrap_or_default().as_str() {
+                    "pm1" => InputNorm::Pm1,
+                    _ => InputNorm::Unit,
+                };
+                match load_ort_backend_with_norm(Path::new(&model_path), OrtProvider::DirectMl, norm) {
                     Ok(backend) => {
                         self.worker = Some(InferenceWorker::spawn(backend));
                         self.loaded_model_path = Some(model_path.clone());
