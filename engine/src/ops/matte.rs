@@ -106,6 +106,13 @@ pub fn spec() -> NodeSpec {
             crate::ops::int_param("gate_dilate", 2, 0, 16),
             crate::ops::int_param("gate_interval", 3, 1, 30),
             ParamSpec {
+                key: "gate_auto_exposure".into(),
+                label: "Gate Auto Exposure".into(),
+                ty: ParamType::Bool,
+                default: ParamValue::Bool(true),
+            },
+            float_param("gate_min_person", 0.005, 0.0, 1.0, 0.001),
+            ParamSpec {
                 key: "gate_input_norm".into(),
                 label: "Gate Input Norm".into(),
                 ty: ParamType::Enum {
@@ -145,6 +152,7 @@ pub struct MatteNode {
     gate_dummy: Option<TextureHandle>,
     gate_submitted_sid: Option<u64>,
     gate_last_sid: Option<u64>,
+    gate_low_streak: u32,
     gate_custom: bool,
 }
 
@@ -182,6 +190,7 @@ impl MatteNode {
             gate_dummy: None,
             gate_submitted_sid: None,
             gate_last_sid: None,
+            gate_low_streak: 0,
             gate_custom: false,
         }
     }
@@ -847,6 +856,9 @@ impl Node for MatteNode {
 
         // B2 gate: parsing model produces a person class mask, held across
         // frames and refreshed every `gate_interval` source frames.
+        // Deliberate simplifications: auto-exposure is a global p99 gain and
+        // the min-person guard keeps the previous gate for 3 refreshes; add
+        // per-region exposure / confidence weighting when real footage needs it.
         let gate_path = ctx
             .params
             .str("gate_model_path")
@@ -876,6 +888,14 @@ impl Node for MatteNode {
                 "pm1" => InputNorm::Pm1,
                 _ => InputNorm::Unit,
             };
+            let gate_auto_exposure = ctx
+                .params
+                .bool("gate_auto_exposure")
+                .unwrap_or(true);
+            let gate_min_person = ctx
+                .params
+                .float("gate_min_person")
+                .unwrap_or(0.005) as f32;
             if !self.gate_custom {
                 let key = (gate_path.clone(), gate_res, gate_norm);
                 if self.gate_worker.is_none() || self.gate_loaded.as_ref() != Some(&key) {
@@ -899,6 +919,7 @@ impl Node for MatteNode {
                             self.gate_tex = None;
                             self.gate_submitted_sid = None;
                             self.gate_last_sid = None;
+                            self.gate_low_streak = 0;
                         }
                         Err(e) => {
                             let msg = format!("core.matte gate model load: {e}");
@@ -928,16 +949,27 @@ impl Node for MatteNode {
                                 mask.data.len()
                             )));
                         }
+                        let mut person_px = 0usize;
                         let bytes: Vec<u8> = mask.data[..n]
                             .iter()
                             .map(|&c| {
                                 if gate_classes.contains(&(c.round().clamp(0.0, 255.0) as u8)) {
+                                    person_px += 1;
                                     255u8
                                 } else {
                                     0u8
                                 }
                             })
                             .collect();
+                        let fraction = person_px as f32 / n as f32;
+                        if !gate_result_acceptable(
+                            fraction,
+                            gate_min_person,
+                            self.gate_tex.is_some(),
+                            &mut self.gate_low_streak,
+                        ) {
+                            continue;
+                        }
                         let tex = gpu
                             .upload_r8(
                                 TextureDesc {
@@ -964,12 +996,14 @@ impl Node for MatteNode {
                     }
                 }
             }
-            let due = self.gate_tex.is_none()
-                || self
-                    .gate_last_sid
-                    .map_or(true, |last| sid >= last.saturating_add(gate_interval));
+            let due = self
+                .gate_last_sid
+                .map_or(true, |last| sid >= last.saturating_add(gate_interval));
             if self.gate_submitted_sid.is_none() && due && self.gate_worker.is_some() {
-                let inp = self.prepare_inference_input(gpu, &input.handle, gate_res)?;
+                let mut inp = self.prepare_inference_input(gpu, &input.handle, gate_res)?;
+                if gate_auto_exposure {
+                    normalize_gate_exposure(&mut inp);
+                }
                 if let Some(wk) = self.gate_worker.as_ref() {
                     wk.submit_latest(sid, inp, gate_res, gate_res);
                 }
@@ -986,5 +1020,88 @@ impl Node for MatteNode {
             ]);
         }
         Err(CookError::NotReady)
+    }
+}
+
+/// Stretch the gate input so its 99th luminance percentile lands at 0.9.
+/// Only brightens (gain clamped to 1..=8): the 256px parsing model classifies
+/// dim frames as all-background, which would erase the person completely.
+/// `data` is interleaved RGB floats in display space.
+fn normalize_gate_exposure(data: &mut [f32]) {
+    const TARGET_P99: f32 = 0.9;
+    const MAX_GAIN: f32 = 8.0;
+    let mut lumas: Vec<f32> = data
+        .chunks_exact(3)
+        .step_by(4)
+        .map(|px| 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2])
+        .collect();
+    if lumas.is_empty() {
+        return;
+    }
+    lumas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p99 = lumas[lumas.len().saturating_sub(1) * 99 / 100];
+    if !(p99 > 0.0) {
+        return;
+    }
+    let gain = (TARGET_P99 / p99).clamp(1.0, MAX_GAIN);
+    if gain <= 1.0 {
+        return;
+    }
+    for v in data.iter_mut() {
+        *v = (*v * gain).clamp(0.0, 1.0);
+    }
+}
+
+/// Guard against parser false negatives wiping out the person: while a valid
+/// gate exists, reject person fractions below `min_person` for up to 3
+/// refreshes (keeps the previous gate), then accept so a stale gate cannot
+/// linger forever when the person actually leaves.
+fn gate_result_acceptable(
+    person_fraction: f32,
+    min_person: f32,
+    has_gate: bool,
+    low_streak: &mut u32,
+) -> bool {
+    if person_fraction >= min_person || !has_gate || *low_streak >= 3 {
+        *low_streak = 0;
+        return true;
+    }
+    *low_streak += 1;
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_gate_exposure_brightens_dark_input() {
+        let mut dark = vec![0.1f32; 64 * 64 * 3];
+        normalize_gate_exposure(&mut dark);
+        assert!((dark[0] - 0.8).abs() < 0.01, "got {}", dark[0]);
+    }
+
+    #[test]
+    fn normalize_gate_exposure_stretches_bright_input_to_target() {
+        let mut bright = vec![0.8f32; 64 * 64 * 3];
+        normalize_gate_exposure(&mut bright);
+        assert!((bright[0] - 0.9).abs() < 0.01, "got {}", bright[0]);
+    }
+
+    #[test]
+    fn gate_guard_keeps_previous_gate_then_releases() {
+        let mut streak = 0;
+        // valid result resets
+        assert!(gate_result_acceptable(0.3, 0.005, true, &mut streak));
+        assert_eq!(streak, 0);
+        // empty result with existing gate is rejected for 3 refreshes
+        assert!(!gate_result_acceptable(0.0, 0.005, true, &mut streak));
+        assert!(!gate_result_acceptable(0.0, 0.005, true, &mut streak));
+        assert!(!gate_result_acceptable(0.0, 0.005, true, &mut streak));
+        // 4th consecutive empty accepted so gate cannot go stale forever
+        assert!(gate_result_acceptable(0.0, 0.005, true, &mut streak));
+        assert_eq!(streak, 0);
+        // no previous gate: accept empty immediately
+        assert!(gate_result_acceptable(0.0, 0.005, false, &mut streak));
     }
 }
