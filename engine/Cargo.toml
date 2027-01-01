@@ -14,3 +14,10 @@ bytemuck.workspace = true
 image.workspace = true
 nokhwa.workspace = true
 ort.workspace = true
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "workloads"
+harness = false
