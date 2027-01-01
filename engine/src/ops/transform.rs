@@ -4,7 +4,7 @@ use crate::error::CookError;
 use crate::gpu::pass::FragmentPass;
 use crate::gpu::pipeline::{BindGroupLayoutDesc, BindingDesc};
 use crate::graph::node::{Node, NodeCookCtx, NodeSpec, Outputs, PortSpec};
-use crate::graph::param::ParamSchema;
+use crate::graph::param::{ParamSchema, ParamSpec, ParamType, ParamValue};
 use crate::graph::value::PortType;
 use crate::ops::{color_value, float_param, input_texture, int_param, require_gpu};
 
@@ -19,6 +19,10 @@ struct TransformUniform {
     sin_r: f32,
     tx: f32,
     ty: f32,
+    transparent_outside: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 }
 
 pub fn spec() -> NodeSpec {
@@ -42,6 +46,14 @@ pub fn spec() -> NodeSpec {
             float_param("scale_y", 1.0, 0.01, 16.0, 0.05),
             int_param("width", 0, 0, 8192),
             int_param("height", 0, 0, 8192),
+            ParamSpec {
+                key: "fit".into(),
+                label: "Fit".into(),
+                ty: ParamType::Enum {
+                    choices: vec!["stretch".into(), "contain".into(), "cover".into()],
+                },
+                default: ParamValue::Enum("stretch".into()),
+            },
         ]),
         time_dependent: false,
         factory: |_| Box::new(TransformNode::default()),
@@ -73,15 +85,39 @@ impl Node for TransformNode {
         let tx = get_f("translate_x")? as f32;
         let ty = get_f("translate_y")? as f32;
         let rad = (get_f("rotate_deg")? as f32).to_radians();
+        let src_w = src.handle.desc().width as f32;
+        let src_h = src.handle.desc().height as f32;
+        let fit = p
+            .enum_str("fit")
+            .map_err(|e| CookError::Error(format!("transform: {e}")))?;
+        // `scale` in the shader divides sample UV (scale > 1 zooms in), so the
+        // fit factor must be the source's on-screen extent relative to output.
+        let fit_pixels = match fit.as_str() {
+            "contain" => (out_w as f32 / src_w.max(1.0)).min(out_h as f32 / src_h.max(1.0)),
+            "cover" => (out_w as f32 / src_w.max(1.0)).max(out_h as f32 / src_h.max(1.0)),
+            _ => 0.0,
+        };
+        let (fit_sx, fit_sy) = if fit_pixels > 0.0 {
+            (
+                src_w * fit_pixels / out_w as f32,
+                src_h * fit_pixels / out_h as f32,
+            )
+        } else {
+            (1.0, 1.0)
+        };
         let u = TransformUniform {
             out_w: out_w as f32,
             out_h: out_h as f32,
-            scale_x: get_f("scale_x")? as f32,
-            scale_y: get_f("scale_y")? as f32,
+            scale_x: get_f("scale_x")? as f32 * fit_sx,
+            scale_y: get_f("scale_y")? as f32 * fit_sy,
             cos_r: rad.cos(),
             sin_r: rad.sin(),
             tx,
             ty,
+            transparent_outside: if fit == "contain" { 1.0 } else { 0.0 },
+            pad0: 0.0,
+            pad1: 0.0,
+            pad2: 0.0,
         };
         let gpu = require_gpu(ctx)?;
 

@@ -162,6 +162,14 @@ impl GpuContext {
         readback::upload_bytes(self, desc, data, 4)
     }
 
+    pub fn upload_rgba8_mirrored(
+        &self,
+        desc: TextureDesc,
+        data: &[u8],
+    ) -> Result<TextureHandle, GpuError> {
+        readback::upload_bytes_ex(self, desc, data, 4, true)
+    }
+
     pub fn upload_r8(&self, desc: TextureDesc, data: &[u8]) -> Result<TextureHandle, GpuError> {
         readback::upload_bytes(self, desc, data, 1)
     }

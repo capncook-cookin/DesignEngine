@@ -11,7 +11,7 @@ use crate::graph::node::{Node, NodeCookCtx, NodeSpec, Outputs, PortSpec};
 use crate::graph::pairing::PairingState;
 use crate::graph::param::{ParamSchema, ParamSpec, ParamType, ParamValue, ParamValues};
 use crate::graph::value::{ColorSpace, PortType, TextureRef, Value};
-use crate::inference::ort_backend::{InputNorm, load_ort_backend_with_norm};
+use crate::inference::ort_backend::{InputNorm, load_ort_backend_with_norm_and_size};
 use crate::inference::{InferenceBackend, InferenceWorker, MaskOutput, OrtProvider};
 use crate::ops::{float_param, input_texture};
 
@@ -106,6 +106,8 @@ pub struct MatteNode {
     last_error: Option<String>,
     custom_backend: bool,
     loaded_model_path: Option<String>,
+    loaded_resolution: u32,
+    loaded_input_size: Option<(u32, u32)>,
     model_failed: Option<(String, String)>,
     in_flight_age: u32,
     last_failed_job: Option<u64>,
@@ -133,6 +135,8 @@ impl MatteNode {
             last_error: None,
             custom_backend: false,
             loaded_model_path: None,
+            loaded_resolution: 0,
+            loaded_input_size: None,
             model_failed: None,
             in_flight_age: 0,
             last_failed_job: None,
@@ -520,6 +524,8 @@ impl Node for MatteNode {
         if !self.custom_backend {
             self.worker = None;
             self.loaded_model_path = None;
+            self.loaded_resolution = 0;
+            self.loaded_input_size = None;
             self.model_failed = None;
         }
     }
@@ -533,45 +539,46 @@ impl Node for MatteNode {
             .params
             .str("model_path")
             .map_err(|e| CookError::Error(format!("matte: {e}")))?;
-        let resolution = ctx
+        let requested_resolution = ctx
             .params
             .int("resolution")
             .map_err(|e| CookError::Error(format!("matte: {e}")))?
             as u32;
 
-        let dims_changed = self.last_source_dims != Some((src_w, src_h))
-            || self.last_resolution != resolution;
-        if dims_changed {
-            self.pairing.clear();
-            self.prev_matte = None;
-            self.submitted_in_flight = None;
-            self.in_flight_age = 0;
-            self.last_failed_job = None;
-            self.last_source_dims = Some((src_w, src_h));
-            self.last_resolution = resolution;
-        }
-
         if !self.custom_backend {
             if model_path.trim().is_empty() {
                 return Err(CookError::Error("core.matte: model_path is empty".into()));
             }
-            if self.loaded_model_path.as_deref() != Some(model_path.as_str()) {
+            let model_changed = self.loaded_model_path.as_deref() != Some(model_path.as_str());
+            let res_changed = self.loaded_resolution != requested_resolution;
+            if model_changed || res_changed {
                 let prev_fail = self.model_failed.clone();
                 self.reset();
-                if let Some((bad_path, msg)) = prev_fail {
-                    if bad_path == model_path {
-                        self.model_failed = Some((bad_path, msg.clone()));
-                        return Err(CookError::Error(msg));
+                if model_changed {
+                    if let Some((bad_path, msg)) = prev_fail {
+                        if bad_path == model_path {
+                            self.model_failed = Some((bad_path, msg.clone()));
+                            return Err(CookError::Error(msg));
+                        }
                     }
                 }
                 let norm = match ctx.params.str("input_norm").unwrap_or_default().as_str() {
                     "pm1" => InputNorm::Pm1,
                     _ => InputNorm::Unit,
                 };
-                match load_ort_backend_with_norm(Path::new(&model_path), OrtProvider::DirectMl, norm) {
+                // Pin dynamic input dims to the requested square size: DirectML
+                // re-plans dynamic graphs every frame (~2-4x slower).
+                match load_ort_backend_with_norm_and_size(
+                    Path::new(&model_path),
+                    OrtProvider::DirectMl,
+                    norm,
+                    Some(requested_resolution),
+                ) {
                     Ok(backend) => {
+                        self.loaded_input_size = backend.input_size();
                         self.worker = Some(InferenceWorker::spawn(backend));
                         self.loaded_model_path = Some(model_path.clone());
+                        self.loaded_resolution = requested_resolution;
                         self.model_failed = None;
                     }
                     Err(e) => {
@@ -583,6 +590,22 @@ impl Node for MatteNode {
             }
         } else if self.worker.is_none() {
             return Err(CookError::Error("core.matte: backend missing".into()));
+        }
+        let resolution = match self.loaded_input_size {
+            Some((w, h)) if w == h && w > 0 => w,
+            _ => requested_resolution,
+        };
+
+        let dims_changed = self.last_source_dims != Some((src_w, src_h))
+            || self.last_resolution != resolution;
+        if dims_changed {
+            self.pairing.clear();
+            self.prev_matte = None;
+            self.submitted_in_flight = None;
+            self.in_flight_age = 0;
+            self.last_failed_job = None;
+            self.last_source_dims = Some((src_w, src_h));
+            self.last_resolution = resolution;
         }
 
         let gpu: &GpuContext = ctx

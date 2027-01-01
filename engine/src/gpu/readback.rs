@@ -9,9 +9,19 @@ fn align256(n: u32) -> u32 {
 
 pub(crate) fn upload_bytes(
     gpu: &GpuContext,
+    desc: TextureDesc,
+    data: &[u8],
+    expected_bpp: u32,
+) -> Result<TextureHandle, GpuError> {
+    upload_bytes_ex(gpu, desc, data, expected_bpp, false)
+}
+
+pub(crate) fn upload_bytes_ex(
+    gpu: &GpuContext,
     mut desc: TextureDesc,
     data: &[u8],
     expected_bpp: u32,
+    mirror_x: bool,
 ) -> Result<TextureHandle, GpuError> {
     let bpp = desc.format.block_copy_size(None).unwrap_or(0);
     if bpp != expected_bpp {
@@ -50,9 +60,19 @@ pub(crate) fn upload_bytes(
         for row in 0..desc.height as usize {
             let src = &data[row * unpadded_row as usize..(row + 1) * unpadded_row as usize];
             let start = row * padded_row as usize;
-            mapped
-                .slice(start..start + src.len())
-                .copy_from_slice(src);
+            if mirror_x {
+                let px = expected_bpp as usize;
+                for (x, chunk) in src.chunks_exact(px).enumerate() {
+                    let dx = start + (desc.width as usize - 1 - x) * px;
+                    mapped
+                        .slice(dx..dx + px)
+                        .copy_from_slice(chunk);
+                }
+            } else {
+                mapped
+                    .slice(start..start + src.len())
+                    .copy_from_slice(src);
+            }
         }
     }
     staging.unmap();

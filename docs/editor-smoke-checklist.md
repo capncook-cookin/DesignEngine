@@ -1,6 +1,6 @@
 # Editor smoke checklist (manual, Windows DX12)
 
-Run: `cargo run -p editor` (optionally `--graph <path.dgraph>`).
+Run: `cargo run --release -p editor` (optionally `--graph <path.dgraph>`, `--perform`, `--no-input`, `--bench <secs>`).
 
 ## Launch and graph editing
 - [ ] Window opens, toolbar/inspector/viewer/canvas visible.
@@ -37,3 +37,11 @@ Run: `cargo run -p editor` (optionally `--graph <path.dgraph>`).
 
 ## Capture
 - [ ] Capture button with `core.capture` node connected triggers PNG write to its `path` param; failure shows toast.
+
+## Phase A additions
+- [ ] Toolbar shows live fps and VRAM; title shows `*` after edit and clears after Save.
+- [ ] "Open…" / "Save…" file dialogs pick `.dgraph`; "…" next to `path` / `model_path` picks image/model.
+- [ ] Camera inspector shows MSMF device picker and Mirror checkbox (flips image horizontally).
+- [ ] Transform `fit` enum: stretch / contain (transparent borders) / cover (crops).
+- [ ] Bottom Log panel records cook errors; Clear empties it.
+- [ ] `--bench 5` prints fps once per second to stderr and exits after 5s.

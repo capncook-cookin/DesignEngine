@@ -276,3 +276,48 @@ fn closed_camera_stream_reopens_and_recovers() {
     }
     assert!(recovered, "camera must reopen stream after error and deliver frames");
 }
+
+#[test]
+fn camera_mirror_flips_horizontally() {
+    let Some(mut gpu) = gpu_or_skip() else { return };
+    let queue: Arc<Mutex<VecDeque<RawFrame>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let mut node = CameraNode::with_source(Box::new(PushSource {
+        queue: queue.clone(),
+    }));
+    let spec = design_engine::ops::camera::spec();
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(
+        "mirror".to_string(),
+        design_engine::graph::param::ParamValue::Bool(true),
+    );
+    let params = ParamValues::from_overrides(&spec.params, &overrides).unwrap();
+    queue.lock().unwrap().push_back(RawFrame {
+        width: 2,
+        height: 1,
+        rgba8: vec![255, 0, 0, 255, 0, 0, 255, 255],
+    });
+    let mut out = None;
+    for fid in 1..120u64 {
+        let f = ctx_frame(fid);
+        let inputs: Vec<Option<Value>> = vec![];
+        let mut cook_ctx = NodeCookCtx {
+            frame: &f,
+            inputs: &inputs,
+            params: &params,
+            gpu: Some(&mut gpu),
+            sink: None,
+            capture_triggered: false,
+        };
+        if let Ok(outs) = node.cook(&mut cook_ctx) {
+            if let Value::Texture(t) = &outs[0] {
+                out = Some(t.clone());
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let t = out.expect("camera should deliver mirrored frame");
+    let px = gpu.readback_rgba8(&t.handle).unwrap();
+    assert_eq!(&px[0..4], &[0, 0, 255, 255], "left pixel must become blue");
+    assert_eq!(&px[4..8], &[255, 0, 0, 255], "right pixel must become red");
+}

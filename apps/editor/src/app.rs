@@ -52,6 +52,13 @@ pub struct EditorApp {
     error_toast: Option<String>,
     frame_id: u64,
     last_frame: Instant,
+    fps: f32,
+    fps_frames: u32,
+    fps_since: Instant,
+    dirty: bool,
+    log: Vec<String>,
+    last_title: String,
+    bench_secs: Option<f64>,
 }
 
 struct WindowHandleOwner(Arc<Window>);
@@ -69,7 +76,12 @@ impl wgpu::rwh::HasDisplayHandle for WindowHandleOwner {
 }
 
 impl EditorApp {
-    pub fn new(graph_path: Option<PathBuf>, start_perform: bool) -> Self {
+    pub fn new(
+        graph_path: Option<PathBuf>,
+        start_perform: bool,
+        interactive: bool,
+        bench_secs: Option<f64>,
+    ) -> Self {
         let mut registry = NodeRegistry::new();
         if let Err(e) = register_core_ops(&mut registry) {
             eprintln!("failed to register core ops: {e}");
@@ -118,12 +130,19 @@ impl EditorApp {
             reload: HotReloadState::new(),
             shader_set: None,
             shader_hashes: Vec::new(),
-            start_perform,
+            start_perform: start_perform && interactive,
             start: Instant::now(),
             pending_capture: false,
             error_toast: None,
             frame_id: 0,
             last_frame: Instant::now(),
+            fps: 0.0,
+            fps_frames: 0,
+            fps_since: Instant::now(),
+            dirty: false,
+            log: Vec::new(),
+            last_title: String::new(),
+            bench_secs,
         }
     }
 
@@ -252,6 +271,25 @@ impl EditorApp {
         self.window = Some(window);
     }
 
+    fn tick_fps(&mut self) {
+        self.fps_frames += 1;
+        let el = self.fps_since.elapsed().as_secs_f64();
+        if el >= 1.0 {
+            self.fps = self.fps_frames as f32 / el as f32;
+            self.fps_frames = 0;
+            self.fps_since = Instant::now();
+            if self.bench_secs.is_some() {
+                eprintln!("editor fps: {:.1}", self.fps);
+            }
+        }
+        if let Some(secs) = self.bench_secs {
+            if self.start.elapsed().as_secs_f64() >= secs {
+                eprintln!("editor bench done: {:.2}s, last fps {:.1}", self.start.elapsed().as_secs_f64(), self.fps);
+                std::process::exit(0);
+            }
+        }
+    }
+
     fn poll_shaders(&mut self) {
         let now = self.start.elapsed().as_secs_f64();
         if !self.reload.due(now) {
@@ -304,6 +342,7 @@ impl EditorApp {
             pending_capture,
             error_toast,
             start,
+            log,
             ..
         } = self;
         let (Some(surface), Some(config), Some(gpu)) = (surface.as_ref(), surface_config.as_ref(), gpu.as_ref()) else {
@@ -334,6 +373,7 @@ impl EditorApp {
             &start,
             pending_capture,
             error_toast,
+            log,
         );
         if !painted {
             let mut encoder = gpu
@@ -380,6 +420,7 @@ impl EditorApp {
                 &self.start,
                 &mut self.pending_capture,
                 &mut self.error_toast,
+                &mut self.log,
             );
         }
         let Self {
@@ -400,6 +441,9 @@ impl EditorApp {
             pending_capture,
             path_field,
             reload,
+            dirty,
+            log,
+            fps,
             ..
         } = self;
         let (Some(surface), Some(config), Some(gpu)) = (surface.as_ref(), surface_config.as_ref(), gpu.as_ref()) else {
@@ -436,6 +480,7 @@ impl EditorApp {
                                         Ok(nd) => {
                                             let id = nd.id;
                                             apply_cmd(undo, doc, registry, runtime, Command::AddNode(nd), error_toast);
+                                            *dirty = true;
                                             canvas.selected = Some(id);
                                         }
                                         Err(e) => *error_toast = Some(e.to_string()),
@@ -445,20 +490,48 @@ impl EditorApp {
                         });
                     ui.label("Path:");
                     ui.add(egui::TextEdit::singleline(path_field).desired_width(200.0));
-                    if ui.button("Save").clicked() {
-                        save_doc(path_field, doc, error_toast);
+                    if ui.button("Save").clicked() && save_doc(path_field, doc, error_toast) {
+                        *dirty = false;
                     }
-                    if ui.button("Load").clicked() {
-                        open_doc(path_field, doc, registry, undo, runtime, error_toast);
+                    if ui.button("Save…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("DesignEngine", &["dgraph"])
+                            .set_file_name(path_field.as_str())
+                            .save_file()
+                        {
+                            *path_field = p.to_string_lossy().replace('\\', "/");
+                            if save_doc(path_field, doc, error_toast) {
+                                *dirty = false;
+                            }
+                        }
+                    }
+                    if ui.button("Load").clicked()
+                        && open_doc(path_field, doc, registry, undo, runtime, error_toast)
+                    {
+                        *dirty = false;
+                    }
+                    if ui.button("Open…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("DesignEngine", &["dgraph"])
+                            .pick_file()
+                        {
+                            *path_field = p.to_string_lossy().replace('\\', "/");
+                            if open_doc(path_field, doc, registry, undo, runtime, error_toast) {
+                                *dirty = false;
+                            }
+                        }
                     }
                     if ui.button("Undo").clicked() {
                         undo.undo(doc, registry);
                         sync_after_edit(doc, runtime, error_toast);
+                        *dirty = true;
                     }
                     if ui.button("Redo").clicked() {
                         undo.redo(doc, registry);
                         sync_after_edit(doc, runtime, error_toast);
+                        *dirty = true;
                     }
+                    ui.label(format!("{:.0} fps", *fps));
                     if let Some(sel) = canvas.selected {
                         if let Some(nd) = doc.nodes.iter().find(|n| n.id == sel) {
                             let cur = nd.bypass;
@@ -472,11 +545,13 @@ impl EditorApp {
                                     Command::SetBypass { node: sel, from: cur, to: checked },
                                     error_toast,
                                 );
+                                *dirty = true;
                             }
                         }
                         if ui.button("Delete").clicked() {
                             if let Some(cmd) = canvas::delete_node_command(doc, sel) {
                                 apply_cmd(undo, doc, registry, runtime, cmd, error_toast);
+                                *dirty = true;
                             }
                             canvas.selected = None;
                         }
@@ -492,16 +567,18 @@ impl EditorApp {
             if undo_pressed {
                 undo.undo(doc, registry);
                 sync_after_edit(doc, runtime, error_toast);
+                *dirty = true;
             }
             if redo_pressed {
                 undo.redo(doc, registry);
                 sync_after_edit(doc, runtime, error_toast);
+                *dirty = true;
             }
-            if save_pressed {
-                save_doc(path_field, doc, error_toast);
+            if save_pressed && save_doc(path_field, doc, error_toast) {
+                *dirty = false;
             }
-            if open_pressed {
-                open_doc(path_field, doc, registry, undo, runtime, error_toast);
+            if open_pressed && open_doc(path_field, doc, registry, undo, runtime, error_toast) {
+                *dirty = false;
             }
 
             egui::Panel::left("inspector")
@@ -521,6 +598,7 @@ impl EditorApp {
                             new: value,
                         };
                         apply_cmd(undo, doc, registry, runtime, cmd, error_toast);
+                        *dirty = true;
                     }
                 });
 
@@ -558,6 +636,26 @@ impl EditorApp {
                     }
                 });
 
+            egui::Panel::bottom("log_panel")
+                .resizable(true)
+                .default_size(80.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("Log");
+                        if ui.small_button("Clear").clicked() {
+                            log.clear();
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .max_height(60.0)
+                        .show(ui, |ui| {
+                            for line in log.iter() {
+                                ui.monospace(line);
+                            }
+                        });
+                });
+
             let node_errors: HashMap<NodeId, String> = doc
                 .nodes
                 .iter()
@@ -570,11 +668,13 @@ impl EditorApp {
                 }
                 for cmd in outcome.commands {
                     apply_cmd(undo, doc, registry, runtime, cmd, error_toast);
+                    *dirty = true;
                 }
                 if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
                     if let Some(sel) = canvas.selected {
                         if let Some(cmd) = canvas::delete_node_command(doc, sel) {
                             apply_cmd(undo, doc, registry, runtime, cmd, error_toast);
+                            *dirty = true;
                         }
                         canvas.selected = None;
                     }
@@ -582,6 +682,15 @@ impl EditorApp {
             });
         });
 
+        let title = format!(
+            "DesignEngine — {}{}",
+            self.path_field,
+            if self.dirty { " *" } else { "" }
+        );
+        if self.last_title != title {
+            window.set_title(&title);
+            self.last_title = title;
+        }
         state.handle_platform_output(window.as_ref(), full_output.platform_output);
         let ppp = full_output.pixels_per_point;
         let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
@@ -662,6 +771,7 @@ fn run_engine_frame_parts(
     start: &Instant,
     pending_capture: &mut bool,
     error_toast: &mut Option<String>,
+    log: &mut Vec<String>,
 ) -> bool {
     let now = Instant::now();
     let delta = now.duration_since(*last_frame).as_secs_f64();
@@ -692,6 +802,12 @@ fn run_engine_frame_parts(
                 let msg = format!("{e}");
                 if error_toast.as_deref() != Some(msg.as_str()) {
                     eprintln!("editor: cook error: {msg}");
+                    if log.last().map(|s| s.as_str()) != Some(msg.as_str()) {
+                        log.push(msg.clone());
+                        if log.len() > 100 {
+                            log.remove(0);
+                        }
+                    }
                 }
                 *error_toast = Some(msg);
             }
@@ -728,11 +844,17 @@ fn run_engine_frame_parts(
     painted
 }
 
-fn save_doc(path: &str, doc: &Document, error_toast: &mut Option<String>) {
+fn save_doc(path: &str, doc: &Document, error_toast: &mut Option<String>) -> bool {
     let p = PathBuf::from(path);
     match doc.save(&p) {
-        Ok(()) => *error_toast = None,
-        Err(e) => *error_toast = Some(format!("save: {e}")),
+        Ok(()) => {
+            *error_toast = None;
+            true
+        }
+        Err(e) => {
+            *error_toast = Some(format!("save: {e}"));
+            false
+        }
     }
 }
 
@@ -743,13 +865,13 @@ fn open_doc(
     undo: &mut UndoStack,
     runtime: &mut GraphRuntime,
     error_toast: &mut Option<String>,
-) {
+) -> bool {
     let p = PathBuf::from(path);
     match Document::load(&p) {
         Ok(loaded) => {
             if let Err(e) = loaded.validate(registry) {
                 *error_toast = Some(format!("load: invalid graph: {e}"));
-                return;
+                return false;
             }
             let previous = doc.clone();
             *doc = loaded;
@@ -757,13 +879,17 @@ fn open_doc(
                 *doc = previous;
                 let _ = runtime.sync(doc);
                 *error_toast = Some(format!("sync: {e}"));
-                return;
+                return false;
             }
             runtime.reset_all();
             undo.clear();
             *error_toast = None;
+            true
         }
-        Err(e) => *error_toast = Some(format!("load: {e}")),
+        Err(e) => {
+            *error_toast = Some(format!("load: {e}"));
+            false
+        }
     }
 }
 
@@ -833,6 +959,7 @@ impl ApplicationHandler for EditorApp {
             }
             WindowEvent::RedrawRequested => {
                 self.poll_shaders();
+                self.tick_fps();
                 self.render(&window);
             }
             _ => {}

@@ -29,7 +29,7 @@ fn photobooth_graph_validates() {
             .kind
             .as_str()
     };
-    for id in [NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6), NodeId(7)] {
+    for id in [NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6), NodeId(7), NodeId(8)] {
         kind_of(id);
     }
     let has_kinds: Vec<&str> = doc.nodes.iter().map(|n| n.kind.as_str()).collect();
@@ -53,7 +53,8 @@ fn photobooth_graph_validates() {
     assert!(has_wire(NodeId(1), "image", NodeId(2), "image"));
     assert!(has_wire(NodeId(2), "foreground", NodeId(3), "image"));
     assert!(has_wire(NodeId(3), "image", NodeId(5), "foreground"));
-    assert!(has_wire(NodeId(4), "image", NodeId(5), "background"));
+    assert!(has_wire(NodeId(4), "image", NodeId(8), "image"));
+    assert!(has_wire(NodeId(8), "image", NodeId(5), "background"));
     assert!(has_wire(NodeId(5), "image", NodeId(6), "image"));
     assert!(has_wire(NodeId(6), "image", NodeId(7), "image"));
 

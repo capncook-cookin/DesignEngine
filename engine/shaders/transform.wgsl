@@ -12,6 +12,10 @@ struct TransformParams {
     sin_r: f32,
     tx: f32,
     ty: f32,
+    transparent_outside: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 };
 
 @vertex
@@ -44,5 +48,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         rotated.x / max(u.scale_x, 0.0001),
         rotated.y / max(u.scale_y, 0.0001),
     ) + vec2<f32>(0.5);
+    if (u.transparent_outside > 0.5 && (src_uv.x < 0.0 || src_uv.x > 1.0 || src_uv.y < 0.0 || src_uv.y > 1.0)) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
     return textureSample(src_tex, src_sampler, src_uv);
 }

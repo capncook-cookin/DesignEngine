@@ -6,7 +6,7 @@ Not affiliated with or endorsed by Derivative / TouchDesigner. No `.toe`/`.tox` 
 
 ## Status
 
-L0 engine core and L1 first slice implemented: pull-based graph runtime, typed ports, parameter schema, `.dgraph` JSON serialization, GPU texture pool/budget, 2D node set, camera IO, matte inference pipeline (ORT adapter), profiling, editor app, Perform Mode, shader hot reload, benchmarks.
+L0 engine core and L1 first slice implemented: pull-based graph runtime, typed ports, parameter schema, `.dgraph` JSON serialization, GPU texture pool/budget, 2D node set, camera IO, matte inference pipeline (ORT adapter with DirectML static-shape pinning), profiling, editor app (fps HUD, log panel, file dialogs, camera picker/mirror, dirty indicator), Perform Mode, shader hot reload, benchmarks.
 
 ## Roadmap
 
@@ -15,8 +15,8 @@ L0 engine core and L1 first slice implemented: pull-based graph runtime, typed p
 
 ## Run
 
-- Editor: `cargo run -p editor -- [--graph <path.dgraph>]`
-- Photobooth example: [`examples/photobooth/README.md`](examples/photobooth/README.md)
+- Editor: `cargo run --release -p editor -- [--graph <path.dgraph>] [--perform] [--no-input] [--bench <secs>]`
+- Photobooth example: [`examples/photobooth/README.md`](examples/photobooth/README.md); launch with `scripts\run_photobooth.bat` (perform) or `scripts\edit_photobooth.bat` (editor)
 - Tests: `cargo test --workspace`
 - Editor manual smoke checklist: [`docs/editor-smoke-checklist.md`](docs/editor-smoke-checklist.md)
 

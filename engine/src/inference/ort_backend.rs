@@ -117,6 +117,18 @@ pub fn load_ort_backend_with_norm(
     provider: OrtProvider,
     norm: InputNorm,
 ) -> Result<Box<dyn InferenceBackend>, InferenceError> {
+    load_ort_backend_with_norm_and_size(model_path, provider, norm, None)
+}
+
+/// Loads an ORT backend. On DirectML, a `static_size` hint pins dynamic
+/// height/width dimensions to that square size, which avoids the large
+/// per-frame penalty of dynamic shapes (verified ~4x on MODNet).
+pub fn load_ort_backend_with_norm_and_size(
+    model_path: &Path,
+    provider: OrtProvider,
+    norm: InputNorm,
+    static_size: Option<u32>,
+) -> Result<Box<dyn InferenceBackend>, InferenceError> {
     let path_str = model_path.display().to_string();
     if !model_path.is_file() {
         return Err(InferenceError::ModelLoad(
@@ -125,7 +137,7 @@ pub fn load_ort_backend_with_norm(
         ));
     }
     let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        load_inner(model_path, provider, norm)
+        load_inner(model_path, provider, norm, static_size)
     }));
     match inner {
         Ok(res) => res.map(|b| Box::new(b) as Box<dyn InferenceBackend>),
@@ -136,7 +148,16 @@ pub fn load_ort_backend_with_norm(
     }
 }
 
-fn load_inner(model_path: &Path, provider: OrtProvider, norm: InputNorm) -> Result<OrtBackend, InferenceError> {
+const BATCH_DIM_NAMES: [&str; 5] = ["batch_size", "batch", "N", "B", "batch_dim"];
+const HEIGHT_DIM_NAMES: [&str; 5] = ["height", "H", "h", "image_height", "input_height"];
+const WIDTH_DIM_NAMES: [&str; 5] = ["width", "W", "w", "image_width", "input_width"];
+
+fn load_inner(
+    model_path: &Path,
+    provider: OrtProvider,
+    norm: InputNorm,
+    static_size: Option<u32>,
+) -> Result<OrtBackend, InferenceError> {
     let path_str = model_path.display().to_string();
     let env = ort_environment()?;
     let session = match provider {
@@ -147,6 +168,20 @@ fn load_inner(model_path: &Path, provider: OrtProvider, norm: InputNorm) -> Resu
                 .map_err(|e| InferenceError::ModelLoad(path_str.clone(), e.to_string()))?
                 .with_execution_providers([ort::ep::DirectML::default().build()])
                 .map_err(|e| InferenceError::ModelLoad(path_str.clone(), e.to_string()))?;
+            if let Some(s) = static_size {
+                // Override names that do not exist are ignored by ORT; this pins
+                // the common symbolic dimension names used by export tools.
+                for name in BATCH_DIM_NAMES {
+                    builder = builder
+                        .with_dimension_override(name, 1)
+                        .map_err(|e| InferenceError::ModelLoad(path_str.clone(), e.to_string()))?;
+                }
+                for name in HEIGHT_DIM_NAMES.iter().chain(WIDTH_DIM_NAMES.iter()) {
+                    builder = builder
+                        .with_dimension_override(name, s as i64)
+                        .map_err(|e| InferenceError::ModelLoad(path_str.clone(), e.to_string()))?;
+                }
+            }
             builder.commit_from_file(model_path)
         }
         OrtProvider::Cpu => {
@@ -192,7 +227,7 @@ fn load_inner(model_path: &Path, provider: OrtProvider, norm: InputNorm) -> Resu
         ));
     }
     let nchw = dims[1] == 3 || dims[3] != 3;
-    let (fixed_h, fixed_w) = if nchw {
+    let (mut fixed_h, mut fixed_w) = if nchw {
         (
             if dims[2] > 0 { Some(dims[2] as u32) } else { None },
             if dims[3] > 0 { Some(dims[3] as u32) } else { None },
@@ -203,6 +238,12 @@ fn load_inner(model_path: &Path, provider: OrtProvider, norm: InputNorm) -> Resu
             if dims[2] > 0 { Some(dims[2] as u32) } else { None },
         )
     };
+    if provider == OrtProvider::DirectMl && fixed_w.is_none() && fixed_h.is_none() {
+        if let Some(s) = static_size {
+            fixed_w = Some(s);
+            fixed_h = Some(s);
+        }
+    }
 
     Ok(OrtBackend {
         session,
@@ -216,6 +257,13 @@ fn load_inner(model_path: &Path, provider: OrtProvider, norm: InputNorm) -> Resu
 }
 
 impl InferenceBackend for OrtBackend {
+    fn input_size(&self) -> Option<(u32, u32)> {
+        match (self.fixed_w, self.fixed_h) {
+            (Some(w), Some(h)) => Some((w, h)),
+            _ => None,
+        }
+    }
+
     fn infer(
         &mut self,
         input_rgb_f32: &[f32],

@@ -1,3 +1,6 @@
+use std::path::Path;
+use std::sync::OnceLock;
+
 use design_engine::error::GraphError;
 use design_engine::graph::document::Document;
 use design_engine::graph::param::{ParamSpec, ParamType, ParamValue};
@@ -42,6 +45,29 @@ pub fn node_param_specs<'a>(
     Ok(spec.params.specs())
 }
 
+fn camera_names() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(design_engine::io::camera::list_camera_names)
+}
+
+fn browse_param(path_key: &str, current: &str) -> Option<String> {
+    let start_dir = Path::new(current)
+        .parent()
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_path_buf());
+    let mut dlg = rfd::FileDialog::new();
+    if let Some(dir) = start_dir {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg = if path_key.contains("model") {
+        dlg.add_filter("ONNX model", &["onnx"])
+    } else {
+        dlg.add_filter("Image", &["png", "jpg", "jpeg", "webp", "bmp"])
+    };
+    dlg.pick_file()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+}
+
 /// Draws the inspector for the selected node. Returns `Some(edit)` for the app to apply.
 pub fn inspector_ui(
     ui: &mut egui::Ui,
@@ -81,7 +107,32 @@ pub fn inspector_ui(
                             ParamValue::Int(i) => i,
                             _ => 0,
                         };
-                        if ui
+                        if nd.kind == "core.camera" && p.key == "device_index" {
+                            let names = camera_names();
+                            if names.is_empty() {
+                                if ui
+                                    .add(egui::DragValue::new(&mut v).range(*min..=*max).speed(1.0))
+                                    .changed()
+                                {
+                                    edit = Some((node_id, p.key.clone(), ParamValue::Int(v)));
+                                }
+                            } else {
+                                let label = names
+                                    .get(v as usize)
+                                    .map(|n| format!("{v}: {n}"))
+                                    .unwrap_or_else(|| format!("{v}: (unknown)"));
+                                egui::ComboBox::from_id_salt((node_id.0, &p.key))
+                                    .selected_text(label)
+                                    .show_ui(ui, |ui| {
+                                        for (i, name) in names.iter().enumerate() {
+                                            let i = i as i64;
+                                            if ui.selectable_value(&mut v, i, format!("{i}: {name}")).changed() {
+                                                edit = Some((node_id, p.key.clone(), ParamValue::Int(v)));
+                                            }
+                                        }
+                                    });
+                            }
+                        } else if ui
                             .add(egui::DragValue::new(&mut v).range(*min..=*max).speed(1.0))
                             .changed()
                         {
@@ -125,7 +176,14 @@ pub fn inspector_ui(
                             _ => String::new(),
                         };
                         if ui.text_edit_singleline(&mut v).changed() {
-                            edit = Some((node_id, p.key.clone(), ParamValue::Str(v)));
+                            edit = Some((node_id, p.key.clone(), ParamValue::Str(v.clone())));
+                        }
+                        if p.key == "path" || p.key == "model_path" {
+                            if ui.small_button("…").clicked() {
+                                if let Some(picked) = browse_param(&p.key, &v) {
+                                    edit = Some((node_id, p.key.clone(), ParamValue::Str(picked)));
+                                }
+                            }
                         }
                     }
                 }

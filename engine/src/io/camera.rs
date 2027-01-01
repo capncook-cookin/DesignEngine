@@ -140,6 +140,13 @@ thread_local! {
 
 static NEXT_NOKHWA_SLOT: AtomicU64 = AtomicU64::new(1);
 
+/// Human-readable names of camera devices in index order (empty if enumeration fails).
+pub fn list_camera_names() -> Vec<String> {
+    nokhwa::query(nokhwa::utils::ApiBackend::MediaFoundation)
+        .map(|cams| cams.into_iter().map(|c| c.human_name()).collect())
+        .unwrap_or_default()
+}
+
 /// Holds only Send configuration; the non-Send `nokhwa::Camera` is created and
 /// owned inside the capture worker thread's TLS (dropped when that thread exits).
 pub struct NokhwaFrameSource {
@@ -169,29 +176,45 @@ impl FrameSource for NokhwaFrameSource {
     fn next_frame(&mut self, _timeout: Duration) -> Result<Option<RawFrame>, IoError> {
         NOKHWA_CAMERAS.with(|cell| -> Result<Option<RawFrame>, IoError> {
             if !cell.borrow().contains_key(&self.slot) {
-                let req = nokhwa::utils::RequestedFormat::new::<nokhwa::pixel_format::RgbAFormat>(
-                    nokhwa::utils::RequestedFormatType::Closest(nokhwa::utils::CameraFormat::new_from(
-                        self.width,
-                        self.height,
-                        nokhwa::utils::FrameFormat::YUYV,
-                        30,
-                    )),
-                );
-                let mut camera = nokhwa::Camera::new(
-                    nokhwa::utils::CameraIndex::Index(self.device_index),
-                    req,
-                )
-                .map_err(|e| {
-                    IoError::Other(format!("open device {} failed: {e}", self.device_index))
-                })?;
-                if !camera.is_stream_open() {
-                    camera.open_stream().map_err(|e| {
-                        IoError::Other(format!(
-                            "open stream for device {} failed: {e}",
-                            self.device_index
-                        ))
-                    })?;
+                // Many webcams expose 720p as NV12/MJPEG; forcing YUYV makes
+                // MSMF fall back to a slow converter (~1-4 fps observed).
+                let mut most_err: Option<String> = None;
+                let mut opened: Option<nokhwa::Camera> = None;
+                for fmt in [
+                    nokhwa::utils::FrameFormat::NV12,
+                    nokhwa::utils::FrameFormat::MJPEG,
+                    nokhwa::utils::FrameFormat::YUYV,
+                ] {
+                    let req = nokhwa::utils::RequestedFormat::new::<nokhwa::pixel_format::RgbAFormat>(
+                        nokhwa::utils::RequestedFormatType::Closest(
+                            nokhwa::utils::CameraFormat::new_from(self.width, self.height, fmt, 30),
+                        ),
+                    );
+                    let mut camera = match nokhwa::Camera::new(
+                        nokhwa::utils::CameraIndex::Index(self.device_index),
+                        req,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            most_err = Some(format!("open device {} failed: {e}", self.device_index));
+                            continue;
+                        }
+                    };
+                    if !camera.is_stream_open() {
+                        if let Err(e) = camera.open_stream() {
+                            most_err = Some(format!(
+                                "open stream for device {} failed: {e}",
+                                self.device_index
+                            ));
+                            continue;
+                        }
+                    }
+                    opened = Some(camera);
+                    break;
                 }
+                let camera = opened.ok_or_else(|| {
+                    IoError::Other(most_err.unwrap_or_else(|| "no camera format available".into()))
+                })?;
                 cell.borrow_mut().insert(self.slot, camera);
             }
 

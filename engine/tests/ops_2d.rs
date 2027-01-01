@@ -10,7 +10,7 @@ use design_engine::gpu::context::GpuContext;
 use design_engine::gpu::texture::{TextureDesc, TextureHandle};
 use design_engine::graph::document::{Document, NodeDoc, Wire};
 use design_engine::graph::node::{FrameContext, Node, NodeCookCtx, NodeSpec, Outputs, PortSpec};
-use design_engine::graph::param::ParamSchema;
+use design_engine::graph::param::{ParamSchema, ParamValue};
 use design_engine::graph::registry::NodeRegistry;
 use design_engine::graph::runtime::GraphRuntime;
 use design_engine::graph::value::{ColorSpace, NodeId, PortType, TextureRef, Value};
@@ -359,6 +359,42 @@ fn feedback_holds_previous_frame_and_resets() {
     rt.sync(&doc).unwrap();
     let o5 = request_tex(&mut rt, 2, 5);
     assert_eq!(rt.gpu().unwrap().readback_rgba8(&o5.handle).unwrap()[1], 255);
+}
+
+#[test]
+fn transform_contain_letterboxes_transparent() {
+    let Some(gpu) = gpu_or_skip() else { return };
+    let data: Vec<u8> = vec![255, 0, 0, 255, 0, 0, 255, 255];
+    let src = gpu.upload_rgba8(rgba_desc(2, 1), &data).unwrap();
+    set_source(1, src, None);
+    let mut t = node(2, "core.transform");
+    t.params.insert("width".into(), ParamValue::Int(4));
+    t.params.insert("height".into(), ParamValue::Int(4));
+    t.params.insert("fit".into(), ParamValue::Enum("contain".into()));
+    let mut t_cover = node(3, "core.transform");
+    t_cover.params.insert("width".into(), ParamValue::Int(4));
+    t_cover.params.insert("height".into(), ParamValue::Int(4));
+    t_cover.params.insert("fit".into(), ParamValue::Enum("cover".into()));
+    let doc = Document {
+        format_version: 1,
+        nodes: vec![node(1, "test.src"), t, t_cover],
+        wires: vec![wire(1, "image", 2, "image"), wire(1, "image", 3, "image")],
+    };
+    let mut rt = build_runtime(&doc, gpu);
+    let contain = request_tex(&mut rt, 2, 1);
+    let pixels = rt.gpu().unwrap().readback_rgba8(&contain.handle).unwrap();
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 4 + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    assert_eq!(px(2, 0)[3], 0, "top letterbox row must be transparent");
+    assert_eq!(px(2, 3)[3], 0, "bottom letterbox row must be transparent");
+    assert!(px(2, 1)[3] > 200, "middle row must contain image, got {:?}", px(2, 1));
+    let cover = request_tex(&mut rt, 3, 2);
+    let pixels = rt.gpu().unwrap().readback_rgba8(&cover.handle).unwrap();
+    for y in 0..4usize {
+        assert_eq!(pixels[(y * 4 + 1) * 4 + 3], 255, "cover row {y} must be opaque");
+    }
 }
 
 #[test]

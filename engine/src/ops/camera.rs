@@ -21,6 +21,12 @@ pub fn spec() -> NodeSpec {
             int_param("device_index", 0, 0, 16),
             int_param("width", 1280, 1, 3840),
             int_param("height", 720, 1, 2160),
+            crate::graph::param::ParamSpec {
+                key: "mirror".into(),
+                label: "Mirror".into(),
+                ty: crate::graph::param::ParamType::Bool,
+                default: crate::graph::param::ParamValue::Bool(false),
+            },
         ]),
         time_dependent: true,
         factory: |_| Box::new(CameraNode::default()),
@@ -70,6 +76,9 @@ impl Node for CameraNode {
         let height = p
             .int("height")
             .map_err(|e| CookError::Error(format!("camera: {e}")))? as u32;
+        let mirror = p
+            .bool("mirror")
+            .map_err(|e| CookError::Error(format!("camera: {e}")))?;
         let key = (device_index, width, height);
 
         if self.opened_params.is_some_and(|old| old != key) {
@@ -131,9 +140,12 @@ impl Node for CameraNode {
                 mip_levels: 1,
                 sample_count: 1,
             };
-            let handle = gpu
-                .upload_rgba8(desc, &raw.rgba8)
-                .map_err(|e| CookError::Error(format!("camera: upload failed: {e}")))?;
+            let handle = if mirror {
+                gpu.upload_rgba8_mirrored(desc, &raw.rgba8)
+            } else {
+                gpu.upload_rgba8(desc, &raw.rgba8)
+            }
+            .map_err(|e| CookError::Error(format!("camera: upload failed: {e}")))?;
             let exposed_id = self.id_base + id;
             if id > self.max_raw_id {
                 self.max_raw_id = id;
