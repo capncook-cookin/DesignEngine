@@ -6,16 +6,25 @@ Not affiliated with or endorsed by Derivative / TouchDesigner. No `.toe`/`.tox` 
 
 ## Status
 
-Pre-code: design docs only. No implementation yet.
+L0 engine core and L1 first slice implemented: pull-based graph runtime, typed ports, parameter schema, `.dgraph` JSON serialization, GPU texture pool/budget, 2D node set, camera IO, matte inference pipeline (ORT adapter), profiling, editor app, Perform Mode, shader hot reload, benchmarks.
 
 ## Roadmap
 
 - **L0** — engine core: graph runtime, typed ports, pull-based cook, clocks, parameter schema, serialization, GPU resource pool, profiling, headless execution.
 - **L1** — first open-source release: 2D node set + minimal editor; photobooth as `examples/photobooth`.
 
+## Run
+
+- Editor: `cargo run -p editor -- [--graph <path.dgraph>]`
+- Photobooth example: [`examples/photobooth/README.md`](examples/photobooth/README.md)
+- Tests: `cargo test --workspace`
+- Editor manual smoke checklist: [`docs/editor-smoke-checklist.md`](docs/editor-smoke-checklist.md)
+
 ## Docs
 
 - [`docs/handoffs/native-engine-handoff.md`](docs/handoffs/native-engine-handoff.md) — decision context and research.
+- [`docs/superpowers/specs/2026-12-31-engine-core-l1-design.md`](docs/superpowers/specs/2026-12-31-engine-core-l1-design.md) — engine core + L1 design.
+- [`docs/superpowers/plans/2026-12-31-engine-core-l1.md`](docs/superpowers/plans/2026-12-31-engine-core-l1.md) — implementation plan.
 
 ## License
 
