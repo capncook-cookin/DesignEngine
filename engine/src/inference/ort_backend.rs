@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use ort::value::ValueType;
 
 use crate::error::InferenceError;
-use crate::inference::{InferenceBackend, MaskOutput};
+use crate::inference::{ClassMaskOutput, InferenceBackend, MaskOutput};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputNorm {
@@ -270,85 +270,190 @@ impl InferenceBackend for OrtBackend {
         width: u32,
         height: u32,
     ) -> Result<MaskOutput, InferenceError> {
-        if width == 0 || height == 0 || input_rgb_f32.len() != (width * height * 3) as usize {
-            return Err(InferenceError::Run(format!(
-                "expected {width}x{height} interleaved RGB f32 input, got {} floats",
-                input_rgb_f32.len()
-            )));
-        }
-        let session = &mut self.session;
-        let input_name = self.input_name.clone();
-        let output_name = self.output_name.clone();
-        let nchw = self.nchw;
-        let norm = self.norm;
-        let tw = self.fixed_w.unwrap_or(width);
-        let th = self.fixed_h.unwrap_or(height);
-
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut resized = resize_rgb_f32(input_rgb_f32, width, height, tw, th);
-            if norm == InputNorm::Pm1 {
-                for v in &mut resized {
-                    *v = (*v - 0.5) / 0.5;
-                }
-            }
-            let data = if nchw {
-                let plane = (tw * th) as usize;
-                let mut chw = vec![0.0f32; plane * 3];
-                for c in 0..3 {
-                    for p in 0..plane {
-                        chw[c * plane + p] = resized[p * 3 + c];
-                    }
-                }
-                chw
-            } else {
-                resized
-            };
-            let shape: Vec<i64> = if nchw {
-                vec![1, 3, th as i64, tw as i64]
-            } else {
-                vec![1, th as i64, tw as i64, 3]
-            };
-            let tensor = ort::value::Tensor::<f32>::from_array((shape, data))
-                .map_err(|e| InferenceError::Run(format!("tensor create: {e}")))?;
-            let outputs = session
-                .run(ort::inputs![input_name.as_str() => tensor])
-                .map_err(|e| InferenceError::Run(format!("session run: {e}")))?;
-            let out = outputs
-                .get(&output_name)
-                .ok_or_else(|| InferenceError::Run(format!("missing output '{output_name}'")))?;
-            let (shape, data) = out
-                .try_extract_tensor::<f32>()
-                .map_err(|e| InferenceError::Run(format!("extract output tensor: {e}")))?;
-            let positive: Vec<u32> = shape
-                .iter()
-                .filter_map(|&d| if d > 0 { Some(d as u32) } else { None })
-                .collect();
-            let (mw, mh) = if positive.len() >= 2 {
-                (positive[positive.len() - 1], positive[positive.len() - 2])
-            } else {
-                (data.len() as u32, 1)
-            };
-            let n = (mw as usize) * (mh as usize);
-            if n == 0 || data.len() < n {
-                return Err(InferenceError::Run(format!(
-                    "mask output shape {shape:?} smaller than expected {mw}x{mh}"
-                )));
-            }
-            let mask_data: Vec<f32> = data[..n]
-                .iter()
-                .map(|&v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
-                .collect();
-            Ok(MaskOutput {
-                width: mw,
-                height: mh,
-                data: mask_data,
-            })
+            let (shape, data) = self.run_output(input_rgb_f32, width, height)?;
+            parse_mask_output(&shape, &data)
         }));
         match run {
             Ok(r) => r,
             Err(_) => Err(InferenceError::Run("ONNX Runtime panicked during infer".into())),
         }
     }
+
+    fn infer_classes(
+        &mut self,
+        input_rgb_f32: &[f32],
+        width: u32,
+        height: u32,
+    ) -> Result<ClassMaskOutput, InferenceError> {
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (shape, data) = self.run_output(input_rgb_f32, width, height)?;
+            parse_class_output(&shape, &data)
+        }));
+        match run {
+            Ok(r) => r,
+            Err(_) => Err(InferenceError::Run(
+                "ONNX Runtime panicked during class infer".into(),
+            )),
+        }
+    }
+}
+
+impl OrtBackend {
+    fn run_output(
+        &mut self,
+        input_rgb_f32: &[f32],
+        width: u32,
+        height: u32,
+    ) -> Result<(Vec<i64>, Vec<f32>), InferenceError> {
+        if width == 0 || height == 0 || input_rgb_f32.len() != (width * height * 3) as usize {
+            return Err(InferenceError::Run(format!(
+                "expected {width}x{height} interleaved RGB f32 input, got {} floats",
+                input_rgb_f32.len()
+            )));
+        }
+        let tw = self.fixed_w.unwrap_or(width);
+        let th = self.fixed_h.unwrap_or(height);
+        let mut resized = resize_rgb_f32(input_rgb_f32, width, height, tw, th);
+        if self.norm == InputNorm::Pm1 {
+            for v in &mut resized {
+                *v = (*v - 0.5) / 0.5;
+            }
+        }
+        let data = if self.nchw {
+            let plane = (tw * th) as usize;
+            let mut chw = vec![0.0f32; plane * 3];
+            for c in 0..3 {
+                for p in 0..plane {
+                    chw[c * plane + p] = resized[p * 3 + c];
+                }
+            }
+            chw
+        } else {
+            resized
+        };
+        let shape: Vec<i64> = if self.nchw {
+            vec![1, 3, th as i64, tw as i64]
+        } else {
+            vec![1, th as i64, tw as i64, 3]
+        };
+        let tensor = ort::value::Tensor::<f32>::from_array((shape, data))
+            .map_err(|e| InferenceError::Run(format!("tensor create: {e}")))?;
+        let outputs = self
+            .session
+            .run(ort::inputs![self.input_name.as_str() => tensor])
+            .map_err(|e| InferenceError::Run(format!("session run: {e}")))?;
+        let out = outputs
+            .get(&self.output_name)
+            .ok_or_else(|| InferenceError::Run(format!("missing output '{}'", self.output_name)))?;
+        let (shape, data) = out
+            .try_extract_tensor::<f32>()
+            .map_err(|e| InferenceError::Run(format!("extract output tensor: {e}")))?;
+        Ok((
+            shape.iter().copied().collect(),
+            data.to_vec(),
+        ))
+    }
+}
+
+fn parse_mask_output(shape: &[i64], data: &[f32]) -> Result<MaskOutput, InferenceError> {
+    let (mw, mh) = if shape.len() == 4 {
+        // [N,C,H,W] vs [N,H,W,C]
+        if shape[1] <= 64 && shape[3] >= shape[1] {
+            (shape[3] as u32, shape[2] as u32)
+        } else {
+            (shape[2] as u32, shape[1] as u32)
+        }
+    } else {
+        let positive: Vec<u32> = shape
+            .iter()
+            .filter_map(|&d| if d > 0 { Some(d as u32) } else { None })
+            .collect();
+        if positive.len() >= 2 {
+            (
+                positive[positive.len() - 1],
+                positive[positive.len() - 2],
+            )
+        } else {
+            (data.len() as u32, 1)
+        }
+    };
+    let n = (mw as usize) * (mh as usize);
+    if n == 0 || data.len() < n {
+        return Err(InferenceError::Run(format!(
+            "mask output shape {shape:?} smaller than expected {mw}x{mh}"
+        )));
+    }
+    let mask_data: Vec<f32> = data[..n]
+        .iter()
+        .map(|&v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+        .collect();
+    Ok(MaskOutput {
+        width: mw,
+        height: mh,
+        data: mask_data,
+    })
+}
+
+fn parse_class_output(shape: &[i64], data: &[f32]) -> Result<ClassMaskOutput, InferenceError> {
+    if shape.len() != 4 {
+        return Err(InferenceError::Run(format!(
+            "expected rank-4 class output [N,C,H,W] or [N,H,W,C], got {shape:?}"
+        )));
+    }
+    let (c, h, w, nchw) = if shape[1] > 1 && shape[1] <= 64 && shape[3] > 1 {
+        (shape[1] as usize, shape[2] as usize, shape[3] as usize, true)
+    } else if shape[3] > 1 && shape[3] <= 64 {
+        (shape[3] as usize, shape[1] as usize, shape[2] as usize, false)
+    } else if shape[1] <= 64 {
+        (shape[1] as usize, shape[2] as usize, shape[3] as usize, true)
+    } else {
+        (shape[3] as usize, shape[1] as usize, shape[2] as usize, false)
+    };
+    if c == 0 || c > 255 || h == 0 || w == 0 {
+        return Err(InferenceError::Run(format!(
+            "unsupported class output shape {shape:?}"
+        )));
+    }
+    let n = c * h * w;
+    if data.len() < n {
+        return Err(InferenceError::Run(format!(
+            "class output shape {shape:?} expected {n} floats, got {}",
+            data.len()
+        )));
+    }
+    let mut classes = Vec::with_capacity(h * w);
+    let plane = h * w;
+    for y in 0..h {
+        for x in 0..w {
+            let mut best = 0usize;
+            let mut best_v = if nchw {
+                let v = data[y * w + x];
+                if v.is_finite() { v } else { f32::NEG_INFINITY }
+            } else {
+                let v = data[(y * w + x) * c];
+                if v.is_finite() { v } else { f32::NEG_INFINITY }
+            };
+            for k in 1..c {
+                let v = if nchw {
+                    data[k * plane + y * w + x]
+                } else {
+                    data[(y * w + x) * c + k]
+                };
+                if v.is_finite() && v > best_v {
+                    best_v = v;
+                    best = k;
+                }
+            }
+            classes.push(best as u8);
+        }
+    }
+    Ok(ClassMaskOutput {
+        width: w as u32,
+        height: h as u32,
+        num_classes: c as u32,
+        classes,
+    })
 }
 
 fn resize_rgb_f32(src: &[f32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<f32> {

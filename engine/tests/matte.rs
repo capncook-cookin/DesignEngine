@@ -640,3 +640,100 @@ fn stalled_inference_aborts_in_flight_after_timeout() {
     assert_ne!(node.in_flight_id(), Some(1), "stalled in-flight job must be aborted and replaced");
     gate.open();
 }
+
+struct ConstMask(f32);
+impl InferenceBackend for ConstMask {
+    fn infer(
+        &mut self,
+        _input: &[f32],
+        width: u32,
+        height: u32,
+    ) -> Result<MaskOutput, InferenceError> {
+        Ok(MaskOutput {
+            width,
+            height,
+            data: vec![self.0; (width * height) as usize],
+        })
+    }
+}
+
+/// Left half = class 4 (person/clothes), right half = class 5 (others/objects).
+struct HalfClassGate {
+    w: u32,
+    h: u32,
+}
+impl InferenceBackend for HalfClassGate {
+    fn infer(
+        &mut self,
+        _input: &[f32],
+        _width: u32,
+        _height: u32,
+    ) -> Result<MaskOutput, InferenceError> {
+        let mut data = Vec::with_capacity((self.w * self.h) as usize);
+        for _y in 0..self.h {
+            for x in 0..self.w {
+                data.push(if x < self.w / 2 { 4.0 } else { 5.0 });
+            }
+        }
+        Ok(MaskOutput {
+            width: self.w,
+            height: self.h,
+            data,
+        })
+    }
+}
+
+#[test]
+fn gate_filters_non_person_classes_out_of_matte() {
+    let Some(mut gpu) = gpu_or_skip() else { return };
+    let mut node = MatteNode::with_backends(
+        Box::new(ConstMask(1.0)),
+        Box::new(HalfClassGate { w: 64, h: 64 }),
+    );
+    let p = params(&[
+        ("resolution", ParamValue::Int(64)),
+        ("gate_resolution", ParamValue::Int(64)),
+        ("gate_classes", ParamValue::Str("1,2,3,4".into())),
+        ("gate_interval", ParamValue::Int(1)),
+        ("gate_dilate", ParamValue::Int(0)),
+        ("temporal_blend", ParamValue::Float(0.0)),
+        ("decontamination", ParamValue::Bool(false)),
+    ]);
+    let src = solid(&gpu, 64, 64, [100, 100, 100, 255]);
+    let mut last_matte: Option<TextureHandle> = None;
+    for fid in 1..=80u64 {
+        if let Ok(outs) = call_cook(&mut node, &mut gpu, &p, &src, fid, fid) {
+            let (_, m, _) = out_texs(&outs);
+            last_matte = Some(m.handle);
+            // Once gate has been applied at least once the right half must be filtered;
+            // loop a little further so the post-gate result is definitely the latest.
+            if fid > 20 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let matte = last_matte.expect("matte output produced");
+    let px = gpu.readback_r8(&matte).unwrap();
+    let w = 64usize;
+    let left = px[32 * w + 10];
+    let right = px[32 * w + 50];
+    assert!(left > 200, "person class must stay in matte, got {left}");
+    assert!(right < 20, "non-person class must be gated out, got {right}");
+}
+
+#[test]
+fn gate_invalid_class_list_errors() {
+    let Some(mut gpu) = gpu_or_skip() else { return };
+    let mut node = MatteNode::with_backends(
+        Box::new(ConstMask(1.0)),
+        Box::new(HalfClassGate { w: 8, h: 8 }),
+    );
+    let p = params(&[
+        ("resolution", ParamValue::Int(64)),
+        ("gate_classes", ParamValue::Str("abc".into())),
+    ]);
+    let src = solid(&gpu, 64, 64, [100, 100, 100, 255]);
+    let res = call_cook(&mut node, &mut gpu, &p, &src, 1, 1);
+    assert!(matches!(&res, Err(CookError::Error(msg)) if msg.contains("invalid gate class")), "got {res:?}");
+}

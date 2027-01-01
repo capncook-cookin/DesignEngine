@@ -2,7 +2,7 @@ use std::path::Path;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::error::CookError;
+use crate::error::{CookError, InferenceError};
 use crate::gpu::context::GpuContext;
 use crate::gpu::pass::FragmentPass;
 use crate::gpu::pipeline::{BindGroupLayoutDesc, BindingDesc};
@@ -22,6 +22,10 @@ struct RefineUniform {
     has_prev: f32,
     radius_uv_x: f32,
     radius_uv_y: f32,
+    gate_on: f32,
+    gate_step_x: f32,
+    gate_step_y: f32,
+    pad: f32,
 }
 
 #[repr(C)]
@@ -86,6 +90,29 @@ pub fn spec() -> NodeSpec {
                 },
                 default: ParamValue::Enum("unit".into()),
             },
+            ParamSpec {
+                key: "gate_model_path".into(),
+                label: "Gate Model Path".into(),
+                ty: ParamType::Str,
+                default: ParamValue::Str(String::new()),
+            },
+            crate::ops::int_param("gate_resolution", 256, 64, 1024),
+            ParamSpec {
+                key: "gate_classes".into(),
+                label: "Gate Classes".into(),
+                ty: ParamType::Str,
+                default: ParamValue::Str("1,2,3,4".into()),
+            },
+            crate::ops::int_param("gate_dilate", 2, 0, 16),
+            crate::ops::int_param("gate_interval", 3, 1, 30),
+            ParamSpec {
+                key: "gate_input_norm".into(),
+                label: "Gate Input Norm".into(),
+                ty: ParamType::Enum {
+                    choices: vec!["unit".into(), "pm1".into()],
+                },
+                default: ParamValue::Enum("unit".into()),
+            },
         ]),
         time_dependent: true,
         factory: |_| Box::new(MatteNode::default()),
@@ -111,6 +138,14 @@ pub struct MatteNode {
     model_failed: Option<(String, String)>,
     in_flight_age: u32,
     last_failed_job: Option<u64>,
+    gate_worker: Option<InferenceWorker>,
+    gate_loaded: Option<(String, u32, InputNorm)>,
+    gate_failed: Option<(String, u32, InputNorm, String)>,
+    gate_tex: Option<TextureHandle>,
+    gate_dummy: Option<TextureHandle>,
+    gate_submitted_sid: Option<u64>,
+    gate_last_sid: Option<u64>,
+    gate_custom: bool,
 }
 
 impl Default for MatteNode {
@@ -140,6 +175,14 @@ impl MatteNode {
             model_failed: None,
             in_flight_age: 0,
             last_failed_job: None,
+            gate_worker: None,
+            gate_loaded: None,
+            gate_failed: None,
+            gate_tex: None,
+            gate_dummy: None,
+            gate_submitted_sid: None,
+            gate_last_sid: None,
+            gate_custom: false,
         }
     }
 
@@ -147,6 +190,20 @@ impl MatteNode {
         let mut n = Self::new();
         n.worker = Some(InferenceWorker::spawn(backend));
         n.custom_backend = true;
+        n
+    }
+
+    /// Test constructor: custom matting backend plus custom gate (class-map)
+    /// backend whose `infer` returns class IDs in `MaskOutput.data`.
+    pub fn with_backends(
+        backend: Box<dyn InferenceBackend>,
+        gate_backend: Box<dyn InferenceBackend>,
+    ) -> Self {
+        let mut n = Self::new();
+        n.worker = Some(InferenceWorker::spawn(backend));
+        n.custom_backend = true;
+        n.gate_worker = Some(InferenceWorker::spawn(gate_backend));
+        n.gate_custom = true;
         n
     }
 
@@ -197,6 +254,7 @@ impl MatteNode {
                     BindingDesc::texture(1),
                     BindingDesc::sampler(2),
                     BindingDesc::uniform(3),
+                    BindingDesc::texture(4),
                 ]),
                 wgpu::FilterMode::Linear,
             )
@@ -374,11 +432,47 @@ impl MatteNode {
             .prev_matte
             .clone()
             .unwrap_or_else(|| self.dummy_prev.clone().unwrap());
+        if self.gate_dummy.is_none() {
+            let dummy = gpu
+                .upload_r8(
+                    TextureDesc {
+                        width: 1,
+                        height: 1,
+                        format: wgpu::TextureFormat::R8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC
+                            | wgpu::TextureUsages::COPY_DST,
+                        mip_levels: 1,
+                        sample_count: 1,
+                    },
+                    &[255u8],
+                )
+                .map_err(|e| CookError::Error(format!("matte gate dummy: {e}")))?;
+            self.gate_dummy = Some(dummy);
+        }
+        let gate_handle = self
+            .gate_tex
+            .clone()
+            .unwrap_or_else(|| self.gate_dummy.clone().unwrap());
+        let gate_on = self.gate_tex.is_some();
+        let gate_dilate = params
+            .int("gate_dilate")
+            .map_err(|e| CookError::Error(format!("matte: {e}")))?
+            .max(0) as f32;
+        let gate_step = if gate_on {
+            gate_dilate / gate_handle.desc().width.max(1) as f32
+        } else {
+            0.0
+        };
         let refine_uniform = RefineUniform {
             temporal_blend: temporal_blend.clamp(0.0, 1.0),
             has_prev: if has_prev { 1.0 } else { 0.0 },
             radius_uv_x: 0.5 / src_w.max(1) as f32,
             radius_uv_y: 0.5 / src_h.max(1) as f32,
+            gate_on: if gate_on { 1.0 } else { 0.0 },
+            gate_step_x: gate_step,
+            gate_step_y: gate_step,
+            pad: 0.0,
         };
         let refine_buf = gpu.create_uniform_buffer("matte refine", bytemuck::bytes_of(&refine_uniform));
         gpu.write_uniform(&refine_buf, bytemuck::bytes_of(&refine_uniform));
@@ -393,6 +487,9 @@ impl MatteNode {
             .texture()
             .create_view(&wgpu::TextureViewDescriptor::default());
         let prev_view = prev_handle
+            .texture()
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let gate_view = gate_handle
             .texture()
             .create_view(&wgpu::TextureViewDescriptor::default());
         let refine_bg = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
@@ -414,6 +511,10 @@ impl MatteNode {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: refine_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&gate_view),
                 },
             ],
         });
@@ -511,6 +612,55 @@ impl MatteNode {
     }
 }
 
+struct ClassAsMaskBackend {
+    inner: Box<dyn InferenceBackend>,
+}
+
+impl InferenceBackend for ClassAsMaskBackend {
+    fn infer(
+        &mut self,
+        input_rgb_f32: &[f32],
+        width: u32,
+        height: u32,
+    ) -> Result<MaskOutput, InferenceError> {
+        let out = self.inner.infer_classes(input_rgb_f32, width, height)?;
+        Ok(MaskOutput {
+            width: out.width,
+            height: out.height,
+            data: out.classes.iter().map(|&c| c as f32).collect(),
+        })
+    }
+
+    fn input_size(&self) -> Option<(u32, u32)> {
+        self.inner.input_size()
+    }
+}
+
+fn parse_class_list(raw: &str) -> Result<Vec<u8>, CookError> {
+    let mut out = Vec::new();
+    for part in raw.split(|c: char| c == ',' || c == ';' || c == ' ') {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let v: u16 = t
+            .parse()
+            .map_err(|_| CookError::Error(format!("core.matte: invalid gate class id '{t}'")))?;
+        if v > 255 {
+            return Err(CookError::Error(format!(
+                "core.matte: gate class id {v} out of range (0..=255)"
+            )));
+        }
+        out.push(v as u8);
+    }
+    if out.is_empty() {
+        return Err(CookError::Error(
+            "core.matte: gate_classes is empty".into(),
+        ));
+    }
+    Ok(out)
+}
+
 impl Node for MatteNode {
     fn reset(&mut self) {
         self.pairing.clear();
@@ -527,6 +677,14 @@ impl Node for MatteNode {
             self.loaded_resolution = 0;
             self.loaded_input_size = None;
             self.model_failed = None;
+        }
+        if !self.gate_custom {
+            self.gate_worker = None;
+            self.gate_loaded = None;
+            self.gate_failed = None;
+            self.gate_tex = None;
+            self.gate_submitted_sid = None;
+            self.gate_last_sid = None;
         }
     }
 
@@ -684,6 +842,139 @@ impl Node for MatteNode {
                     worker.submit_latest(jid, inp, resolution, resolution);
                     self.submitted_in_flight = Some(jid);
                 }
+            }
+        }
+
+        // B2 gate: parsing model produces a person class mask, held across
+        // frames and refreshed every `gate_interval` source frames.
+        let gate_path = ctx
+            .params
+            .str("gate_model_path")
+            .map_err(|e| CookError::Error(format!("matte: {e}")))?;
+        if self.gate_custom || !gate_path.trim().is_empty() {
+            let gate_res = ctx
+                .params
+                .int("gate_resolution")
+                .map_err(|e| CookError::Error(format!("matte: {e}")))?
+                .max(1) as u32;
+            let gate_classes = parse_class_list(
+                &ctx.params
+                    .str("gate_classes")
+                    .map_err(|e| CookError::Error(format!("matte: {e}")))?,
+            )?;
+            let gate_interval = ctx
+                .params
+                .int("gate_interval")
+                .map_err(|e| CookError::Error(format!("matte: {e}")))?
+                .max(1) as u64;
+            let gate_norm = match ctx
+                .params
+                .str("gate_input_norm")
+                .unwrap_or_default()
+                .as_str()
+            {
+                "pm1" => InputNorm::Pm1,
+                _ => InputNorm::Unit,
+            };
+            if !self.gate_custom {
+                let key = (gate_path.clone(), gate_res, gate_norm);
+                if self.gate_worker.is_none() || self.gate_loaded.as_ref() != Some(&key) {
+                    if let Some((fp, fr, fnorm, msg)) = self.gate_failed.clone() {
+                        if fp == gate_path && fr == gate_res && fnorm == gate_norm {
+                            return Err(CookError::Error(msg));
+                        }
+                    }
+                    match load_ort_backend_with_norm_and_size(
+                        Path::new(&gate_path),
+                        OrtProvider::DirectMl,
+                        gate_norm,
+                        Some(gate_res),
+                    ) {
+                        Ok(backend) => {
+                            self.gate_worker = Some(InferenceWorker::spawn(Box::new(
+                                ClassAsMaskBackend { inner: backend },
+                            )));
+                            self.gate_loaded = Some(key);
+                            self.gate_failed = None;
+                            self.gate_tex = None;
+                            self.gate_submitted_sid = None;
+                            self.gate_last_sid = None;
+                        }
+                        Err(e) => {
+                            let msg = format!("core.matte gate model load: {e}");
+                            self.gate_failed =
+                                Some((gate_path.clone(), gate_res, gate_norm, msg.clone()));
+                            return Err(CookError::Error(msg));
+                        }
+                    }
+                }
+            }
+            let mut gate_results = Vec::new();
+            if let Some(wk) = self.gate_worker.as_ref() {
+                while let Some(r) = wk.try_recv() {
+                    gate_results.push(r);
+                }
+            }
+            for r in gate_results {
+                self.gate_submitted_sid = None;
+                match r {
+                    Ok((_jid, mask)) => {
+                        let n = (mask.width as usize) * (mask.height as usize);
+                        if mask.width == 0 || mask.height == 0 || mask.data.len() < n {
+                            return Err(CookError::Error(format!(
+                                "core.matte gate: invalid class mask {}x{} len {}",
+                                mask.width,
+                                mask.height,
+                                mask.data.len()
+                            )));
+                        }
+                        let bytes: Vec<u8> = mask.data[..n]
+                            .iter()
+                            .map(|&c| {
+                                if gate_classes.contains(&(c.round().clamp(0.0, 255.0) as u8)) {
+                                    255u8
+                                } else {
+                                    0u8
+                                }
+                            })
+                            .collect();
+                        let tex = gpu
+                            .upload_r8(
+                                TextureDesc {
+                                    width: mask.width,
+                                    height: mask.height,
+                                    format: wgpu::TextureFormat::R8Unorm,
+                                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                        | wgpu::TextureUsages::COPY_SRC
+                                        | wgpu::TextureUsages::COPY_DST,
+                                    mip_levels: 1,
+                                    sample_count: 1,
+                                },
+                                &bytes,
+                            )
+                            .map_err(|e| {
+                                CookError::Error(format!("core.matte gate texture: {e}"))
+                            })?;
+                        self.gate_tex = Some(tex);
+                    }
+                    Err(e) => {
+                        return Err(CookError::Error(format!(
+                            "core.matte gate inference failed: {e}"
+                        )));
+                    }
+                }
+            }
+            let due = self.gate_tex.is_none()
+                || self
+                    .gate_last_sid
+                    .map_or(true, |last| sid >= last.saturating_add(gate_interval));
+            if self.gate_submitted_sid.is_none() && due && self.gate_worker.is_some() {
+                let inp = self.prepare_inference_input(gpu, &input.handle, gate_res)?;
+                if let Some(wk) = self.gate_worker.as_ref() {
+                    wk.submit_latest(sid, inp, gate_res, gate_res);
+                }
+                self.gate_submitted_sid = Some(sid);
+                self.gate_last_sid = Some(sid);
             }
         }
 

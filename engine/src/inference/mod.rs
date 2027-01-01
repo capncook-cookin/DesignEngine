@@ -11,10 +11,30 @@ pub trait InferenceBackend: Send {
         height: u32,
     ) -> Result<MaskOutput, InferenceError>;
 
+    /// Per-pixel argmax class map (human parsing / multiclass segmentation).
+    fn infer_classes(
+        &mut self,
+        _input_rgb_f32: &[f32],
+        _width: u32,
+        _height: u32,
+    ) -> Result<ClassMaskOutput, InferenceError> {
+        Err(InferenceError::Run(
+            "backend does not support class masks".into(),
+        ))
+    }
+
     /// Fixed square model input size, if the model requires one.
     fn input_size(&self) -> Option<(u32, u32)> {
         None
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassMaskOutput {
+    pub width: u32,
+    pub height: u32,
+    pub num_classes: u32,
+    pub classes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

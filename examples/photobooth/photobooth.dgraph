@@ -18,10 +18,16 @@
       "pos": [240.0, 40.0],
       "params": {
         "model_path": "examples/photobooth/models/matting.onnx",
-        "resolution": 320,
+        "resolution": 256,
         "decontamination": true,
         "temporal_blend": 0.25,
-        "input_norm": "pm1"
+        "input_norm": "pm1",
+        "gate_model_path": "examples/photobooth/models/parse.onnx",
+        "gate_resolution": 256,
+        "gate_classes": "1,2,3,4",
+        "gate_dilate": 2,
+        "gate_interval": 2,
+        "gate_input_norm": "unit"
       },
       "bypass": false
     },
