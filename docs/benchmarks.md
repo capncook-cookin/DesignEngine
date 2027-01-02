@@ -55,6 +55,13 @@ Notes: workload 2 is a held-pair cook (no GPU work while no new mask); workload 
 2. Sample VRAM every 5 s with `nvidia-smi --query-gpu=memory.used --format=csv,noheader` (or Task Manager GPU dedicated memory). Record peak VRAM; pass criteria: steady-state ≤ 2 GB for the 2D/photobooth profile, no monotonic growth over 30 minutes.
 3. Record dropped-frame count (`FrameStats.dropped_frames`), adapter, driver version, camera model, and ONNX model name/license.
 
+### Result — dev GTX 950, portable `dist/DesignEngine/editor.exe`, 2027-01-02
+
+Command: `powershell -File scripts\soak.ps1 -Seconds 1800` (photobooth graph, webcam `Wed Camera`, MODNet + MediaPipe selfie parse, DirectML).
+Loop fps (editor log, 1788 samples): avg 131.7, range ~111–144 after startup (camera source capped ~17 fps; loop fps is not person fps).
+VRAM (`nvidia-smi memory.used`, 10 s samples): 922 MB at t=1s (pre-load), ~1753 MB once models loaded, 300–900 s avg 1716 MB, 900–1804 s avg 1676 MB, last 1774 MB — flat, no upward trend. Peak 1844 MB device-wide (includes desktop/other apps).
+Errors: 0 cook errors after the two expected startup `not ready` lines (Webcam, Person Matte). Log: `dist\soak.log`.
+
 ## TouchDesigner comparison rules
 
 - Compare only on machines with ≥ 4 GB VRAM; do not claim parity/advantage from benches on lower-VRAM or different-GPU systems.
