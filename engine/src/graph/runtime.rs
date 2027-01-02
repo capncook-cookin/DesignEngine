@@ -12,7 +12,7 @@ use crate::graph::node::{
 };
 use crate::graph::param::{ParamSchema, ParamValue, ParamValues};
 use crate::graph::registry::NodeRegistry;
-use crate::graph::value::{NodeId, Value};
+use crate::graph::value::{NodeId, PortType, TextureRef, Value};
 use crate::profile::FrameStats;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -65,6 +65,7 @@ pub struct GraphRuntime {
     incoming: HashMap<NodeId, HashMap<String, (NodeId, String)>>,
     outgoing: HashMap<NodeId, Vec<NodeId>>,
     paths: HashMap<NodeId, String>,
+    flat_of: HashMap<(Vec<NodeId>, NodeId), NodeId>,
     stats: FrameStats,
     frame_active: bool,
     pending_capture: HashSet<NodeId>,
@@ -79,6 +80,7 @@ impl GraphRuntime {
             incoming: HashMap::new(),
             outgoing: HashMap::new(),
             paths: HashMap::new(),
+            flat_of: HashMap::new(),
             stats: FrameStats::default(),
             frame_active: false,
             pending_capture: HashSet::new(),
@@ -102,9 +104,14 @@ impl GraphRuntime {
 
     pub fn sync(&mut self, doc: &Document) -> Result<(), EngineError> {
         doc.validate(&self.registry)?;
-        let FlatGraph { doc: flat_doc, paths } = flatten(doc)?;
+        let FlatGraph {
+            doc: flat_doc,
+            paths,
+            flat_of,
+        } = flatten(doc)?;
         let doc = &flat_doc;
         self.paths = paths;
+        self.flat_of = flat_of;
 
         let mut new_incoming: HashMap<NodeId, HashMap<String, (NodeId, String)>> = HashMap::new();
         let mut new_outgoing: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
@@ -454,6 +461,77 @@ impl GraphRuntime {
     /// Path of a flat runtime node (e.g. `/Photo Booth/Matte`) when known.
     pub fn node_path(&self, node: NodeId) -> Option<&str> {
         self.paths.get(&node).map(String::as_str)
+    }
+
+    /// Maps a node id in the document at `network_path` (empty for top level)
+    /// to its flat runtime node id.
+    pub fn flat_node_id(&self, network_path: &[NodeId], node: NodeId) -> Option<NodeId> {
+        self.flat_of
+            .get(&(network_path.to_vec(), node))
+            .copied()
+            .filter(|id| self.nodes.contains_key(id))
+    }
+
+    /// Cooks `node` (if needed) and returns one view-only preview layer.
+    /// Layer ids that match a Texture output port return that output; other
+    /// ids are produced by `Node::preview_layer` (e.g. `tracks`, `gate`).
+    pub fn request_preview_layer(
+        &mut self,
+        node: NodeId,
+        layer: &str,
+        frame: &FrameContext,
+    ) -> Result<TextureRef, EngineError> {
+        let kind = self
+            .nodes
+            .get(&node)
+            .ok_or(GraphError::UnknownNode(node))?
+            .kind
+            .clone();
+        let parts = self.spec_parts(&kind)?;
+        if let Some(port) = parts
+            .outputs
+            .iter()
+            .find(|p| p.name == layer && p.ty == PortType::Texture)
+        {
+            let (value, _) = self.pull_output(node, &port.name, frame)?;
+            return match value {
+                Value::Texture(t) => Ok(t),
+                other => Err(CookError::Error(format!(
+                    "preview layer '{layer}' on node {} is not a texture ({:?})",
+                    node.0,
+                    other.port_type()
+                ))
+                .into()),
+            };
+        }
+        // Internal layer: the node must be cooked for this frame first.
+        let first_tex = parts
+            .outputs
+            .iter()
+            .find(|p| p.ty == PortType::Texture)
+            .map(|p| p.name.clone())
+            .ok_or_else(|| {
+                CookError::Error(format!("node {} has no texture outputs for preview", node.0))
+            })?;
+        self.pull_output(node, &first_tex, frame)?;
+        let outputs = self
+            .nodes
+            .get(&node)
+            .and_then(|rt| rt.cached_outputs.clone())
+            .ok_or_else(|| CookError::Error(format!("node {} produced no outputs", node.0)))?;
+        let gpu = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| CookError::Error("GPU context unavailable".into()))?;
+        let rt = self.nodes.get_mut(&node).unwrap();
+        match rt.node.preview_layer(gpu, layer, &outputs)? {
+            Some(tex) => Ok(tex),
+            None => Err(CookError::Error(format!(
+                "preview layer '{layer}' unavailable on {}",
+                rt.kind
+            ))
+            .into()),
+        }
     }
 
     fn propagate_upstream(&self, from_node: NodeId, e: CookError) -> CookError {

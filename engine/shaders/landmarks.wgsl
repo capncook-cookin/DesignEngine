@@ -7,6 +7,7 @@ struct OverlayParams {
     resolution: vec2<f32>,
     point_count: u32,
     bone_count: u32,
+    show_source: f32,
     points: array<vec4<f32>, 42>,
     bones: array<vec4<f32>, 42>,
 };
@@ -32,7 +33,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let base = textureSample(src_tex, src_sampler, in.uv);
-    var color = base.rgb;
+    var color = mix(vec3<f32>(0.0, 0.0, 0.0), base.rgb, clamp(u.show_source, 0.0, 1.0));
     let pos = in.uv * u.resolution;
     let bone_color = vec3<f32>(0.08, 0.62, 0.22);
     let point_color = vec3<f32>(1.0, 0.78, 0.08);

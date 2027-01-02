@@ -1,7 +1,7 @@
 use crate::error::CookError;
 use crate::gpu::context::GpuContext;
 use crate::graph::param::{ParamSchema, ParamValues};
-use crate::graph::value::{NodeId, PortType, Value};
+use crate::graph::value::{NodeId, PortType, TextureRef, Value};
 
 pub type Outputs = Vec<Value>;
 
@@ -47,6 +47,18 @@ pub struct NodeCookCtx<'a> {
 pub trait Node {
     fn reset(&mut self);
     fn cook(&mut self, ctx: &mut NodeCookCtx<'_>) -> Result<Outputs, CookError>;
+
+    /// View-only preview layer (e.g. tracking overlay on black, matte gate
+    /// mask). `outputs` are the node's last cooked outputs for this frame.
+    /// `Ok(None)` means the node does not expose this layer.
+    fn preview_layer(
+        &mut self,
+        _gpu: &GpuContext,
+        _layer: &str,
+        _outputs: &[Value],
+    ) -> Result<Option<TextureRef>, CookError> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Debug)]

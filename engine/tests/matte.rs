@@ -737,3 +737,43 @@ fn gate_invalid_class_list_errors() {
     let res = call_cook(&mut node, &mut gpu, &p, &src, 1, 1);
     assert!(matches!(&res, Err(CookError::Error(msg)) if msg.contains("invalid gate class")), "got {res:?}");
 }
+
+#[test]
+fn preview_layer_gate_returns_parser_mask() {
+    let Some(mut gpu) = gpu_or_skip() else { return };
+    let mut node = MatteNode::with_backends(
+        Box::new(ConstMask(1.0)),
+        Box::new(HalfClassGate { w: 64, h: 64 }),
+    );
+    let p = params(&[
+        ("resolution", ParamValue::Int(64)),
+        ("gate_resolution", ParamValue::Int(64)),
+        ("gate_classes", ParamValue::Str("1,2,3,4".into())),
+        ("gate_interval", ParamValue::Int(1)),
+        ("gate_dilate", ParamValue::Int(0)),
+        ("temporal_blend", ParamValue::Float(0.0)),
+    ]);
+    let src = solid(&gpu, 64, 64, [100, 100, 100, 255]);
+    let mut last_outs = None;
+    let mut gate_layer = None;
+    for fid in 1..=120u64 {
+        if let Ok(outs) = call_cook(&mut node, &mut gpu, &p, &src, fid, fid) {
+            if let Some(tex) = node.preview_layer(&gpu, "gate", &outs).unwrap() {
+                gate_layer = Some(tex);
+                last_outs = Some(outs);
+                if fid > 20 {
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let _ = last_outs.expect("matte outputs produced");
+    let gate = gate_layer.expect("gate preview layer available");
+    assert_eq!(gate.handle.desc().width, 64);
+    assert_eq!(gate.handle.desc().height, 64);
+    let px = gpu.readback_r8(&gate.handle).unwrap();
+    let w = 64usize;
+    assert!(px[32 * w + 10] > 200, "left half is person class");
+    assert!(px[32 * w + 50] < 20, "right half is background class");
+}

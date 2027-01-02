@@ -1033,6 +1033,24 @@ impl Node for MatteNode {
         }
         Err(CookError::NotReady)
     }
+
+    fn preview_layer(
+        &mut self,
+        _gpu: &GpuContext,
+        layer: &str,
+        _outputs: &[Value],
+    ) -> Result<Option<crate::graph::value::TextureRef>, CookError> {
+        if layer != "gate" {
+            return Ok(None);
+        }
+        Ok(self.gate_tex.clone().map(|handle| {
+            crate::graph::value::TextureRef {
+                handle,
+                source_frame_id: self.last_source_sid,
+                color_space: ColorSpace::Srgb,
+            }
+        }))
+    }
 }
 
 /// Stretch the gate input so its 99th luminance percentile lands at 0.9.

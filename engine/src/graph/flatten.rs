@@ -12,6 +12,8 @@ pub struct FlatGraph {
     pub doc: Document,
     /// Flat node id -> network path like `/Webcam` or `/Photo Booth/Matte`.
     pub paths: HashMap<NodeId, String>,
+    /// (network path, node id in that document) -> flat runtime node id.
+    pub flat_of: HashMap<(Vec<NodeId>, NodeId), NodeId>,
 }
 
 type Src = (NodeId, String);
@@ -41,6 +43,7 @@ pub fn flatten(root: &Document) -> Result<FlatGraph, GraphError> {
             wires: f.wires,
         },
         paths: f.paths,
+        flat_of: f.flat_of,
     })
 }
 

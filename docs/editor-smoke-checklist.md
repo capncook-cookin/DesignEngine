@@ -61,3 +61,10 @@ Run: `cargo run --release -p editor` (optionally `--graph <path.dgraph>`, `--per
 - [ ] Index fingertip moving right of center switches output to the cover image; cover follows fingertip; fingertip left of center returns to preview.
 - [ ] `core.tracks_channel` landmark param accepts `wrist`, `palm`, `index_tip`, numeric 8; unknown name shows node error.
 - [ ] Missing model path shows a clear `core.hand_tracking: ...` error; fixing path recovers without restart.
+
+## Layer preview (tracking / matte)
+- [ ] Select Hand Tracking: inspector shows `Layer` dropdown with only `Tracks (on black)` and a 16:9 thumbnail under the params.
+- [ ] Tracks thumbnail: pure black background with green bones + yellow points over hands; no hand → solid black (no stale skeleton).
+- [ ] Select Matte: dropdown lists `Matte`, `Gate`, `Foreground`, `Source`; `Matte` default shows white mask on black; `Gate` shows parser mask (or red error when no gate model); `Foreground` shows decontaminated subject on black; `Source` shows raw input.
+- [ ] Selected node not wired to Display still updates its thumbnail every frame; cook errors show red text instead of image.
+- [ ] Thumbnail/layer choice is not saved into `.dgraph`; entering Perform Mode (F11/Tab) hides the inspector and stops preview cooking.

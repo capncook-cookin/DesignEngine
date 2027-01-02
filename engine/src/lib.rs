@@ -3,6 +3,7 @@ pub mod graph;
 pub mod inference;
 pub mod io;
 pub mod ops;
+pub mod preview;
 pub mod gpu;
 pub mod profile;
 pub mod tracking;

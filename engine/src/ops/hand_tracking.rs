@@ -31,6 +31,9 @@ struct OverlayUniform {
     resolution: [f32; 2],
     point_count: u32,
     bone_count: u32,
+    /// 1.0 = sample the source image underneath; 0.0 = draw on pure black.
+    show_source: f32,
+    _pad: [u32; 3],
     points: [[f32; 4]; MAX_POINTS],
     bones: [[f32; 4]; MAX_POINTS],
 }
@@ -261,6 +264,101 @@ impl HandTrackingNode {
         Ok((rgb, rw, rh))
     }
 
+    /// Renders landmarks/bones over the source image (`black = false`) or on
+    /// pure black (`black = true`). Returns `None` when there are no hands and
+    /// `render_when_empty` is false.
+    fn render_overlay(
+        &mut self,
+        gpu: &GpuContext,
+        source: &TextureHandle,
+        hands: &[TrackedSubject],
+        black: bool,
+        render_when_empty: bool,
+    ) -> Result<Option<TextureHandle>, CookError> {
+        let sw = source.desc().width;
+        let sh = source.desc().height;
+        let mut u = OverlayUniform {
+            resolution: [sw as f32, sh as f32],
+            point_count: 0,
+            bone_count: 0,
+            show_source: if black { 0.0 } else { 1.0 },
+            _pad: [0; 3],
+            points: [[0.0; 4]; MAX_POINTS],
+            bones: [[0.0; 4]; MAX_POINTS],
+        };
+        let mut drawn_hands = 0usize;
+        for hand in hands
+            .iter()
+            .filter(|h| h.kind == SubjectKind::Hand)
+            .take(MAX_HANDS)
+        {
+            if hand.landmarks.len() < HAND_LANDMARK_COUNT {
+                continue;
+            }
+            let base = drawn_hands * HAND_LANDMARK_COUNT;
+            for i in 0..HAND_LANDMARK_COUNT {
+                let lm = hand.landmarks[i];
+                u.points[base + i] = [lm.x, lm.y, 0.0, 0.0];
+            }
+            for (bi, &(a, b)) in HAND_CONNECTIONS.iter().enumerate() {
+                let la = hand.landmarks[a];
+                let lb = hand.landmarks[b];
+                u.bones[base + bi] = [la.x, la.y, lb.x, lb.y];
+            }
+            drawn_hands += 1;
+        }
+        if drawn_hands == 0 && !render_when_empty {
+            return Ok(None);
+        }
+        u.point_count = (drawn_hands * HAND_LANDMARK_COUNT) as u32;
+        u.bone_count = (drawn_hands * HAND_CONNECTIONS.len()) as u32;
+        self.ensure_overlay_pass(gpu)?;
+        let preview = gpu
+            .create_render_target(sw, sh, wgpu::TextureFormat::Rgba8UnormSrgb)
+            .map_err(|e| CookError::Error(format!("hand_tracking preview target: {e}")))?;
+        let pipeline = {
+            let pass = self.overlay_pass.as_mut().unwrap();
+            pass.pipeline(
+                gpu.device(),
+                gpu.pipelines(),
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                None,
+            )?
+        };
+        let uniform = gpu.create_uniform_buffer("landmarks", bytemuck::bytes_of(&u));
+        gpu.write_uniform(&uniform, bytemuck::bytes_of(&u));
+        let pass = self.overlay_pass.as_ref().unwrap();
+        let source_view = source
+            .texture()
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hand_tracking overlay bg"),
+            layout: &pass.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&pass.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = gpu
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hand_tracking overlay encoder"),
+            });
+        gpu.run_fullscreen_to_texture(&mut encoder, &pipeline, &bg, &preview);
+        gpu.submit_marked(encoder, &[source, &preview]);
+        Ok(Some(preview))
+    }
+
     /// Builds the preview (source + skeleton overlay) and Tracks for a result.
     fn handle_hands_result(
         &mut self,
@@ -276,91 +374,9 @@ impl HandTrackingNode {
             .in_flight_value()
             .cloned()
             .ok_or_else(|| CookError::Error("hand_tracking: missing pinned source".into()))?;
-        let sw = source.desc().width;
-        let sh = source.desc().height;
-
-        let preview_handle = if hands.is_empty() {
-            source.clone()
-        } else {
-            self.ensure_overlay_pass(gpu)?;
-            let mut u = OverlayUniform {
-                resolution: [sw as f32, sh as f32],
-                point_count: 0,
-                bone_count: 0,
-                points: [[0.0; 4]; MAX_POINTS],
-                bones: [[0.0; 4]; MAX_POINTS],
-            };
-            let mut drawn_hands = 0usize;
-            for hand in hands
-                .iter()
-                .filter(|h| h.kind == SubjectKind::Hand)
-                .take(MAX_HANDS)
-            {
-                if hand.landmarks.len() < HAND_LANDMARK_COUNT {
-                    continue;
-                }
-                let base = drawn_hands * HAND_LANDMARK_COUNT;
-                for i in 0..HAND_LANDMARK_COUNT {
-                    let lm = hand.landmarks[i];
-                    u.points[base + i] = [lm.x, lm.y, 0.0, 0.0];
-                }
-                for (bi, &(a, b)) in HAND_CONNECTIONS.iter().enumerate() {
-                    let la = hand.landmarks[a];
-                    let lb = hand.landmarks[b];
-                    u.bones[base + bi] = [la.x, la.y, lb.x, lb.y];
-                }
-                drawn_hands += 1;
-            }
-            if drawn_hands == 0 {
-                source.clone()
-            } else {
-                u.point_count = (drawn_hands * HAND_LANDMARK_COUNT) as u32;
-                u.bone_count = (drawn_hands * HAND_CONNECTIONS.len()) as u32;
-                let preview = gpu
-                    .create_render_target(sw, sh, wgpu::TextureFormat::Rgba8UnormSrgb)
-                    .map_err(|e| CookError::Error(format!("hand_tracking preview target: {e}")))?;
-                let pipeline = {
-                    let pass = self.overlay_pass.as_mut().unwrap();
-                    pass.pipeline(
-                        gpu.device(),
-                        gpu.pipelines(),
-                        wgpu::TextureFormat::Rgba8UnormSrgb,
-                        None,
-                    )?
-                };
-                let uniform = gpu.create_uniform_buffer("landmarks", bytemuck::bytes_of(&u));
-                gpu.write_uniform(&uniform, bytemuck::bytes_of(&u));
-                let pass = self.overlay_pass.as_ref().unwrap();
-                let source_view = source
-                    .texture()
-                    .create_view(&wgpu::TextureViewDescriptor::default());
-                let bg = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("hand_tracking overlay bg"),
-                    layout: &pass.bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&source_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&pass.sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: uniform.as_entire_binding(),
-                        },
-                    ],
-                });
-                let mut encoder =
-                    gpu.device()
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("hand_tracking overlay encoder"),
-                        });
-                gpu.run_fullscreen_to_texture(&mut encoder, &pipeline, &bg, &preview);
-                gpu.submit_marked(encoder, &[&source, &preview]);
-                preview
-            }
+        let preview_handle = match self.render_overlay(gpu, &source, &hands, false, false)? {
+            Some(handle) => handle,
+            None => source.clone(),
         };
 
         let mut subjects: Vec<TrackedSubject> = hands
@@ -584,6 +600,37 @@ impl Node for HandTrackingNode {
         }
         Err(CookError::NotReady)
     }
+
+    fn preview_layer(
+        &mut self,
+        gpu: &GpuContext,
+        layer: &str,
+        outputs: &[Value],
+    ) -> Result<Option<TextureRef>, CookError> {
+        if layer != "tracks" {
+            return Ok(None);
+        }
+        let Some(Value::Tracks(tracks)) = outputs.get(1) else {
+            return Err(CookError::Error(
+                "core.hand_tracking: missing tracks output for preview".into(),
+            ));
+        };
+        let Some(Value::Texture(preview)) = outputs.get(0) else {
+            return Err(CookError::Error(
+                "core.hand_tracking: missing preview output for preview".into(),
+            ));
+        };
+        let handle = self
+            .render_overlay(gpu, &preview.handle, &tracks.subjects, true, true)?
+            .ok_or_else(|| {
+                CookError::Error("core.hand_tracking: tracks layer not rendered".into())
+            })?;
+        Ok(Some(TextureRef {
+            handle,
+            source_frame_id: Some(tracks.source_frame_id),
+            color_space: ColorSpace::Srgb,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -796,6 +843,66 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
         assert_eq!(node.completed_source_frame_id(), Some(1));
+    }
+
+    #[test]
+    fn tracks_preview_layer_renders_skeleton_on_black() {
+        let Some(mut gpu) = common_gpu_or_skip() else { return };
+        let backend = FakeHandBackend::new(vec![hand_fixture(0.25)]);
+        let mut node = HandTrackingNode::with_backend(Box::new(backend));
+        let p = params(&node);
+        let input = upload_source(&gpu, 160, 120, Some(7));
+        let f = frame(1);
+        assert!(matches!(
+            cook_once(&mut node, &mut gpu, &input, &p, &f),
+            Err(CookError::NotReady)
+        ));
+        let out = poll_until_ok(&mut node, &mut gpu, &input, &p);
+        let layer = node
+            .preview_layer(&gpu, "tracks", &out)
+            .unwrap()
+            .expect("tracks layer exists");
+        assert_eq!(layer.source_frame_id, Some(7));
+        assert_eq!(layer.handle.desc().width, 160);
+        assert_eq!(layer.handle.desc().height, 120);
+        let px = gpu.readback_rgba8(&layer.handle).unwrap();
+        let mut lit = 0usize;
+        let mut black = 0usize;
+        for p in px.chunks_exact(4) {
+            if p[0] > 8 || p[1] > 8 || p[2] > 8 {
+                lit += 1;
+            } else if p[0] == 0 && p[1] == 0 && p[2] == 0 {
+                black += 1;
+            }
+        }
+        assert!(lit > 10, "expected drawn skeleton/points, lit={lit}");
+        assert!(black > 100, "expected pure black background, black={black}");
+        assert!(node.preview_layer(&gpu, "other", &out).unwrap().is_none());
+    }
+
+    #[test]
+    fn tracks_preview_layer_is_black_without_hands() {
+        let Some(mut gpu) = common_gpu_or_skip() else { return };
+        let mut node = HandTrackingNode::with_backend(Box::new(FakeHandBackend::new(vec![])));
+        let p = params(&node);
+        let input = upload_source(&gpu, 64, 48, Some(4));
+        let f = frame(1);
+        assert!(matches!(
+            cook_once(&mut node, &mut gpu, &input, &p, &f),
+            Err(CookError::NotReady)
+        ));
+        let out = poll_until_ok(&mut node, &mut gpu, &input, &p);
+        let layer = node
+            .preview_layer(&gpu, "tracks", &out)
+            .unwrap()
+            .expect("tracks layer exists");
+        assert_eq!(layer.handle.desc().width, 64);
+        assert_eq!(layer.handle.desc().height, 48);
+        let px = gpu.readback_rgba8(&layer.handle).unwrap();
+        assert!(
+            px.chunks_exact(4).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0),
+            "no-hand tracks layer must be pure black"
+        );
     }
 
     // Small local wrapper so this module's test can skip without GPU.

@@ -7,7 +7,7 @@ use design_engine::graph::document::Document;
 use design_engine::graph::node::{FrameContext, PresentTarget, SinkCtx};
 use design_engine::graph::registry::NodeRegistry;
 use design_engine::graph::runtime::GraphRuntime;
-use design_engine::graph::value::NodeId;
+use design_engine::graph::value::{NodeId, TextureRef};
 use design_engine::gpu::context::{GpuConfig, GpuContext};
 use design_engine::gpu::shader::ShaderSet;
 use design_engine::ops::register_core_ops;
@@ -24,6 +24,7 @@ use crate::canvas::{self, CanvasInteraction, ViewTransform};
 use crate::commands::{Command, UndoStack};
 use crate::inspector;
 use crate::perform::{HotReloadState, PerformState};
+use crate::preview::PreviewView;
 use crate::viewer::Viewer;
 
 pub struct EditorApp {
@@ -43,6 +44,10 @@ pub struct EditorApp {
     active_path: Vec<NodeId>,
     runtime: GraphRuntime,
     viewer: Option<Viewer>,
+    preview_view: Option<PreviewView>,
+    /// Layer chosen per flat runtime node id (editor session only).
+    preview_layers: HashMap<NodeId, String>,
+    preview_error: Option<String>,
     view: ViewTransform,
     canvas: CanvasInteraction,
     undo: UndoStack,
@@ -130,6 +135,9 @@ impl EditorApp {
             active_path: Vec::new(),
             runtime,
             viewer: None,
+            preview_view: None,
+            preview_layers: HashMap::new(),
+            preview_error: None,
             view: ViewTransform::default(),
             canvas: CanvasInteraction::default(),
             undo: UndoStack::new(),
@@ -252,6 +260,13 @@ impl EditorApp {
                 None
             }
         };
+        let preview_view = match PreviewView::new(&gpu) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.error_toast = Some(format!("preview view init failed: {e}"));
+                None
+            }
+        };
         let mut runtime = GraphRuntime::new(self.registry.clone(), Some(gpu_runtime));
         if let Err(e) = runtime.sync(&self.doc) {
             self.error_toast = Some(format!("graph sync failed: {e}"));
@@ -284,6 +299,7 @@ impl EditorApp {
         };
         self.runtime = runtime;
         self.viewer = viewer;
+        self.preview_view = preview_view;
         self.shader_set = shader_set;
         if let Some(set) = self.shader_set.as_ref() {
             self.shader_hashes = set.hashes();
@@ -358,6 +374,24 @@ impl EditorApp {
         }
     }
 
+    fn selected_preview_request(
+        &self,
+    ) -> Option<(NodeId, &'static design_engine::preview::PreviewLayer)> {
+        let sel = self.canvas.selected?;
+        let nd = self.doc.nodes.iter().find(|n| n.id == sel)?;
+        let layers = design_engine::preview::layers_for_kind(&nd.kind);
+        if layers.is_empty() {
+            return None;
+        }
+        let flat_id = self.runtime.flat_node_id(&self.active_path, sel)?;
+        let chosen = self
+            .preview_layers
+            .get(&flat_id)
+            .and_then(|id| design_engine::preview::layer_for_kind(&nd.kind, id))
+            .unwrap_or(&layers[0]);
+        Some((flat_id, chosen))
+    }
+
     fn set_perform(&mut self, on: bool) {
         if on == self.perform.active() {
             return;
@@ -407,6 +441,7 @@ impl EditorApp {
         let view_tex = surface_frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut preview_out = None;
         let painted = run_engine_frame_parts(
             runtime,
             root,
@@ -420,6 +455,8 @@ impl EditorApp {
             pending_capture,
             error_toast,
             log,
+            None,
+            &mut preview_out,
         );
         if !painted {
             let mut encoder = gpu
@@ -456,6 +493,8 @@ impl EditorApp {
             self.render_perform(window);
             return;
         }
+        let preview_request = self.selected_preview_request();
+        let mut preview_out: Option<Result<TextureRef, String>> = None;
         if let Some(target) = self.viewer.as_ref().map(|v| v.present_target()) {
             run_engine_frame_parts(
                 &mut self.runtime,
@@ -467,8 +506,22 @@ impl EditorApp {
                 &mut self.pending_capture,
                 &mut self.error_toast,
                 &mut self.log,
+                preview_request.map(|(id, layer)| (id, layer.id)),
+                &mut preview_out,
             );
         }
+        let preview_err = match (preview_request, preview_out) {
+            (Some((_, layer)), Some(Ok(tex))) => {
+                match (self.preview_view.as_mut(), self.gpu.as_ref()) {
+                    (Some(view), Some(gpu)) => view.render(gpu, &tex.handle, layer.mode).err(),
+                    _ => Some("preview view unavailable".to_string()),
+                }
+            }
+            (Some(_), Some(Err(msg))) => Some(msg),
+            (Some(_), None) => Some("preview unavailable".to_string()),
+            _ => None,
+        };
+        self.preview_error = preview_err;
         let Self {
             surface,
             surface_config,
@@ -482,6 +535,9 @@ impl EditorApp {
             active_path,
             runtime,
             viewer,
+            preview_view,
+            preview_layers,
+            preview_error,
             view,
             canvas,
             undo,
@@ -721,6 +777,61 @@ impl EditorApp {
                         apply_cmd(undo, doc, root, active_path, registry, runtime, cmd, error_toast);
                         *dirty = true;
                     }
+                    if let Some(sel) = canvas.selected {
+                        if let Some(nd) = doc.nodes.iter().find(|n| n.id == sel) {
+                            let layers = design_engine::preview::layers_for_kind(&nd.kind);
+                            if !layers.is_empty() {
+                                if let Some(flat_id) = runtime.flat_node_id(active_path, sel) {
+                                    let current = preview_layers
+                                        .get(&flat_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| layers[0].id.to_string());
+                                    let current_label = layers
+                                        .iter()
+                                        .find(|l| l.id == current)
+                                        .map(|l| l.label)
+                                        .unwrap_or(layers[0].label);
+                                    ui.separator();
+                                    ui.horizontal(|ui| {
+                                        ui.label("Layer");
+                                        egui::ComboBox::from_id_salt(("preview_layer", flat_id.0))
+                                            .selected_text(current_label)
+                                            .show_ui(ui, |ui| {
+                                                for layer in layers {
+                                                    if ui
+                                                        .selectable_label(
+                                                            layer.id == current,
+                                                            layer.label,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        preview_layers
+                                                            .insert(flat_id, layer.id.to_string());
+                                                    }
+                                                }
+                                            });
+                                    });
+                                    if let Some(err) = preview_error.as_ref() {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(255, 120, 120),
+                                            err,
+                                        );
+                                    } else if let Some(pv) = preview_view.as_mut() {
+                                        let id = pv.texture_id(renderer, gpu.device());
+                                        let w = ui
+                                            .available_width()
+                                            .min(crate::preview::PREVIEW_WIDTH as f32);
+                                        let h = w * crate::preview::PREVIEW_HEIGHT as f32
+                                            / crate::preview::PREVIEW_WIDTH as f32;
+                                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                                            id,
+                                            egui::vec2(w, h),
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 });
 
             egui::Panel::right("viewer")
@@ -908,6 +1019,8 @@ fn run_engine_frame_parts(
     pending_capture: &mut bool,
     error_toast: &mut Option<String>,
     log: &mut Vec<String>,
+    preview_request: Option<(NodeId, &str)>,
+    preview_out: &mut Option<Result<TextureRef, String>>,
 ) -> bool {
     let now = Instant::now();
     let delta = now.duration_since(*last_frame).as_secs_f64();
@@ -988,6 +1101,11 @@ fn run_engine_frame_parts(
             }
         }
     }
+    *preview_out = preview_request.map(|(node, layer)| {
+        runtime
+            .request_preview_layer(node, layer, &frame)
+            .map_err(|e| e.to_string())
+    });
     painted
 }
 
