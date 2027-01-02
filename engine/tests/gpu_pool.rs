@@ -167,3 +167,41 @@ fn no_per_frame_readback() {
     drop(h);
     assert_eq!(gpu.take_io_counters().1, 0);
 }
+
+#[test]
+fn shared_budget_spans_two_contexts() {
+    let cfg = GpuConfig {
+        texture_budget_bytes: 2048,
+    };
+    let Ok(gpu_a) = GpuContext::new_headless_with_config(cfg.clone()) else {
+        eprintln!("skipping GPU test: no adapter");
+        return;
+    };
+    let counter = gpu_a.shared_budget_counter();
+    let gpu_b = GpuContext::from_device_sharing_budget(
+        gpu_a.device_arc(),
+        gpu_a.queue_arc(),
+        gpu_a.info().clone(),
+        cfg,
+        counter,
+    );
+    let desc = TextureDesc {
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        ..r8_desc(32, 32)
+    };
+    assert_eq!(desc.bytes(), 1024);
+    let _a = gpu_a
+        .pool()
+        .allocate(gpu_a.device(), gpu_a.queue(), desc.clone(), OwnerTag::Pool)
+        .unwrap();
+    let _b = gpu_b
+        .pool()
+        .allocate(gpu_b.device(), gpu_b.queue(), desc.clone(), OwnerTag::Pool)
+        .unwrap();
+    assert_eq!(gpu_a.shared_allocated_bytes(), 2048);
+    let err = gpu_b
+        .pool()
+        .allocate(gpu_b.device(), gpu_b.queue(), desc, OwnerTag::Pool)
+        .unwrap_err();
+    assert!(matches!(err, GpuError::BudgetExceeded { .. }));
+}

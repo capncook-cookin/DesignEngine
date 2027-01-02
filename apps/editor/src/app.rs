@@ -224,7 +224,14 @@ impl EditorApp {
             info.clone(),
             GpuConfig::default(),
         );
-        let gpu_runtime = GpuContext::from_device(device, queue, info, GpuConfig::default());
+        let shared_budget = gpu.shared_budget_counter();
+        let gpu_runtime = GpuContext::from_device_sharing_budget(
+            device,
+            queue,
+            info,
+            GpuConfig::default(),
+            shared_budget,
+        );
         let egui_renderer = egui_wgpu::Renderer::new(
             gpu.device(),
             config.format,
@@ -252,6 +259,16 @@ impl EditorApp {
         let shader_dir = std::env::var_os("DESIGN_ENGINE_SHADERS_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
+                // Portable builds ship shaders next to the executable; fall
+                // back to the source tree path for `cargo run`.
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        let shipped = dir.join("shaders");
+                        if shipped.is_dir() {
+                            return shipped;
+                        }
+                    }
+                }
                 PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("..")
                     .join("..")
@@ -313,6 +330,27 @@ impl EditorApp {
             .into_iter()
             .map(|e| format!("{}: {}", e.name, e.message))
             .collect();
+        let (new_lines, toast) =
+            crate::perform::reload_error_change(self.reload.errors(), &errs);
+        if !new_lines.is_empty() {
+            for line in &new_lines {
+                eprintln!("editor: {line}");
+                self.log.push(line.clone());
+            }
+            if self.log.len() > 100 {
+                let excess = self.log.len() - 100;
+                self.log.drain(..excess);
+            }
+            if let Some(t) = toast {
+                self.error_toast = Some(t);
+            } else if self
+                .error_toast
+                .as_deref()
+                .is_some_and(|m| m.starts_with("shader reload"))
+            {
+                self.error_toast = None;
+            }
+        }
         self.reload.record(errs);
         if hashes != self.shader_hashes {
             self.shader_hashes = hashes;

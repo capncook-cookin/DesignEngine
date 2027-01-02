@@ -130,6 +130,7 @@ pub struct MatteNode {
     worker: Option<InferenceWorker>,
     pairing: PairingState<TextureHandle, CompletedTuple>,
     last_source_dims: Option<(u32, u32)>,
+    last_source_sid: Option<u64>,
     last_resolution: u32,
     submitted_in_flight: Option<u64>,
     resize_pass: Option<FragmentPass>,
@@ -168,6 +169,7 @@ impl MatteNode {
             worker: None,
             pairing: PairingState::new(),
             last_source_dims: None,
+            last_source_sid: None,
             last_resolution: 0,
             submitted_in_flight: None,
             resize_pass: None,
@@ -676,6 +678,7 @@ impl Node for MatteNode {
         self.prev_matte = None;
         self.submitted_in_flight = None;
         self.last_source_dims = None;
+        self.last_source_sid = None;
         self.last_resolution = 0;
         self.in_flight_age = 0;
         self.last_failed_job = None;
@@ -765,7 +768,13 @@ impl Node for MatteNode {
 
         let dims_changed = self.last_source_dims != Some((src_w, src_h))
             || self.last_resolution != resolution;
-        if dims_changed {
+        let source_restart = crate::ops::source_restarted(self.last_source_sid, input.source_frame_id);
+        if dims_changed || source_restart {
+            if source_restart && !dims_changed {
+                self.gate_tex = None;
+                self.gate_last_sid = None;
+                self.gate_low_streak = 0;
+            }
             self.pairing.clear();
             self.prev_matte = None;
             self.submitted_in_flight = None;
@@ -773,6 +782,9 @@ impl Node for MatteNode {
             self.last_failed_job = None;
             self.last_source_dims = Some((src_w, src_h));
             self.last_resolution = resolution;
+        }
+        if input.source_frame_id.is_some() {
+            self.last_source_sid = input.source_frame_id;
         }
 
         let gpu: &GpuContext = ctx

@@ -471,7 +471,7 @@ impl GraphRuntime {
         }
     }
 
-    fn output_version(&self, node: NodeId, port: &str) -> Option<u64> {
+    pub fn output_version(&self, node: NodeId, port: &str) -> Option<u64> {
         let rt = self.nodes.get(&node)?;
         let spec = self.registry.get(&rt.kind)?;
         let idx = spec.outputs.iter().position(|p| p.name == port)?;
@@ -552,7 +552,6 @@ impl GraphRuntime {
 
         if let Some(err) = first_err {
             let rt = self.nodes.get_mut(&node).unwrap();
-            rt.output_versions = versions;
             rt.last_cook_key = None;
             rt.cached_outputs = None;
             rt.node_error = Some(err.to_string());
@@ -578,11 +577,11 @@ impl GraphRuntime {
             }
             let chosen = outs.get(port_idx).cloned().flatten();
             let rt = self.nodes.get_mut(&node).unwrap();
-            rt.output_versions = versions.clone();
             match chosen {
                 Some(val) => {
                     if outs.iter().all(|o| o.is_some()) {
                         let values: Vec<Value> = outs.into_iter().map(|o| o.unwrap()).collect();
+                        rt.output_versions = versions.clone();
                         rt.last_cook_key = Some(key);
                         rt.cached_outputs = Some(values);
                         rt.cached_error = None;
@@ -668,7 +667,6 @@ impl GraphRuntime {
                         parts.outputs.len()
                     ));
                     let rt = self.nodes.get_mut(&node).unwrap();
-                    rt.output_versions = versions;
                     rt.last_cook_key = None;
                     rt.cached_outputs = None;
                     rt.node_error = Some(err.to_string());
@@ -678,7 +676,6 @@ impl GraphRuntime {
                 }
                 Err(e) => {
                     let rt = self.nodes.get_mut(&node).unwrap();
-                    rt.output_versions = versions;
                     rt.last_cook_key = None;
                     rt.cached_outputs = None;
                     rt.node_error = Some(e.to_string());

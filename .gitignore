@@ -1,3 +1,7 @@
 /target/
 examples/photobooth/models/
 examples/photobooth/assets/
+
+/dist/
+examples/hand_demo/models/
+examples/hand_demo/assets/

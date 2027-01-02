@@ -32,11 +32,13 @@ pub fn spec() -> NodeSpec {
 #[derive(Default)]
 pub struct FeedbackNode {
     stored: Option<TextureHandle>,
+    last_sid: Option<u64>,
 }
 
 impl Node for FeedbackNode {
     fn reset(&mut self) {
         self.stored = None;
+        self.last_sid = None;
     }
 
     fn cook(&mut self, ctx: &mut NodeCookCtx<'_>) -> Result<Outputs, CookError> {
@@ -45,6 +47,14 @@ impl Node for FeedbackNode {
             .params
             .bool("reset")
             .map_err(|e| CookError::Error(format!("feedback: {e}")))?;
+        // New capture source (frame id did not advance) must not blend with
+        // the previous source's last frame.
+        if crate::ops::source_restarted(self.last_sid, src.source_frame_id) {
+            self.stored = None;
+        }
+        if src.source_frame_id.is_some() {
+            self.last_sid = src.source_frame_id;
+        }
         let w = src.handle.desc().width;
         let h = src.handle.desc().height;
         let dims_changed = self

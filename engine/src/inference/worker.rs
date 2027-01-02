@@ -3,18 +3,32 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::error::InferenceError;
-use crate::inference::{InferenceBackend, MaskOutput};
+use crate::graph::value::TrackedSubject;
+use crate::inference::{HandInferParams, InferenceBackend, MaskOutput};
+
+enum JobKind {
+    Mask,
+    Hand(HandInferParams),
+}
+
+/// Result of one worker job. Matte uses `Mask`, tracking uses `Tracks`.
+#[derive(Clone, Debug)]
+pub enum WorkerOutput {
+    Mask(MaskOutput),
+    Tracks(Vec<TrackedSubject>),
+}
 
 struct PendingJob {
     id: u64,
     input: Vec<f32>,
     width: u32,
     height: u32,
+    kind: JobKind,
 }
 
 struct WorkerState {
     pending: Option<PendingJob>,
-    result: Option<Result<(u64, MaskOutput), InferenceError>>,
+    result: Option<Result<(u64, WorkerOutput), InferenceError>>,
     dropped_jobs: u64,
     failed_id: Option<u64>,
     stop: bool,
@@ -52,13 +66,18 @@ impl InferenceWorker {
                     st.pending.take()
                 };
                 let Some(job) = job else { break };
-                let inferred = catch_unwind(AssertUnwindSafe(|| {
-                    backend.infer(&job.input, job.width, job.height)
+                let inferred = catch_unwind(AssertUnwindSafe(|| match &job.kind {
+                    JobKind::Mask => backend
+                        .infer(&job.input, job.width, job.height)
+                        .map(WorkerOutput::Mask),
+                    JobKind::Hand(params) => backend
+                        .infer_hand(&job.input, job.width, job.height, params)
+                        .map(WorkerOutput::Tracks),
                 }))
                 .unwrap_or_else(|_| Err(InferenceError::Run("inference backend panicked".into())));
                 let mut st = thread_shared.0.lock().unwrap_or_else(|e| e.into_inner());
                 match inferred {
-                    Ok(mask) => st.result = Some(Ok((job.id, mask))),
+                    Ok(output) => st.result = Some(Ok((job.id, output))),
                     Err(e) => {
                         st.failed_id = Some(job.id);
                         st.result = Some(Err(e));
@@ -80,6 +99,28 @@ impl InferenceWorker {
         width: u32,
         height: u32,
     ) -> u64 {
+        self.submit_job(source_frame_id, input, width, height, JobKind::Mask)
+    }
+
+    pub fn submit_latest_hand(
+        &self,
+        source_frame_id: u64,
+        input: Vec<f32>,
+        width: u32,
+        height: u32,
+        params: HandInferParams,
+    ) -> u64 {
+        self.submit_job(source_frame_id, input, width, height, JobKind::Hand(params))
+    }
+
+    fn submit_job(
+        &self,
+        source_frame_id: u64,
+        input: Vec<f32>,
+        width: u32,
+        height: u32,
+        kind: JobKind,
+    ) -> u64 {
         let (m, cv) = &*self.shared;
         let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
         let replaced = st
@@ -89,6 +130,7 @@ impl InferenceWorker {
                 input,
                 width,
                 height,
+                kind,
             })
             .is_some();
         let dropped_now = if replaced {
@@ -101,9 +143,20 @@ impl InferenceWorker {
         dropped_now
     }
 
-    pub fn try_recv(&self) -> Option<Result<(u64, MaskOutput), InferenceError>> {
+    pub fn try_recv_output(&self) -> Option<Result<(u64, WorkerOutput), InferenceError>> {
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.result.take()
+    }
+
+    /// Mask-only receive used by matte nodes.
+    pub fn try_recv(&self) -> Option<Result<(u64, MaskOutput), InferenceError>> {
+        self.try_recv_output().map(|r| match r {
+            Ok((id, WorkerOutput::Mask(m))) => Ok((id, m)),
+            Ok(_) => Err(InferenceError::Run(
+                "unexpected non-mask result from worker".into(),
+            )),
+            Err(e) => Err(e),
+        })
     }
 
     pub fn take_failed_id(&self) -> Option<u64> {

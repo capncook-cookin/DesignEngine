@@ -53,3 +53,11 @@ Run: `cargo run --release -p editor` (optionally `--graph <path.dgraph>`, `--per
 - [ ] Rename a node in the inspector; duplicate or `/` name is rejected with a toast.
 - [ ] Display checkbox marks one output node; unchecking falls back to first `core.output`.
 - [ ] Nested component (comp inside comp) works and error toast shows `/Outer/Inner/...` path.
+
+## Hand tracking demo
+- [ ] Models in `examples/hand_demo/models/` + cover asset in `examples/hand_demo/assets/`; launch `editor.exe --graph examples\hand_demo\hand_demo.dgraph`.
+- [ ] Camera preview shows green skeleton + yellow landmarks on hands; up to 2 hands tracked.
+- [ ] Hand absent → raw camera preview, no stale skeleton.
+- [ ] Index fingertip moving right of center switches output to the cover image; cover follows fingertip; fingertip left of center returns to preview.
+- [ ] `core.tracks_channel` landmark param accepts `wrist`, `palm`, `index_tip`, numeric 8; unknown name shows node error.
+- [ ] Missing model path shows a clear `core.hand_tracking: ...` error; fixing path recovers without restart.

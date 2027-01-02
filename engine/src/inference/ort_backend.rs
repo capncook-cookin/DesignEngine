@@ -76,7 +76,7 @@ fn find_ort_dylib() -> Result<PathBuf, InferenceError> {
     ))
 }
 
-fn ort_environment() -> Result<&'static ort::environment::Environment, InferenceError> {
+pub(crate) fn ort_environment() -> Result<&'static ort::environment::Environment, InferenceError> {
     if let Some(env) = ORT_ENV.get() {
         return Ok(env);
     }

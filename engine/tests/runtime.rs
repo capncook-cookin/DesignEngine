@@ -395,6 +395,40 @@ fn error_propagates_and_clears_after_fix() {
 }
 
 #[test]
+fn output_version_unchanged_when_cook_fails() {
+    let mut doc = Document {
+        format_version: 1,
+        nodes: vec![
+            node(1, "test.gen"),
+            node(2, "test.flaky"),
+            node(3, "test.pass"),
+        ],
+        wires: vec![wire(1, "out", 2, "in"), wire(2, "out", 3, "in")],
+    };
+    doc.nodes[1]
+        .params
+        .insert("fail".into(), ParamValue::Bool(false));
+    let mut rt = runtime(&doc);
+    rt.request_output(NodeId(3), "out", &frame(1)).unwrap();
+    let before = rt
+        .output_version(NodeId(2), "out")
+        .expect("flaky node has an output version");
+    doc.nodes[1]
+        .params
+        .insert("fail".into(), ParamValue::Bool(true));
+    rt.sync(&doc).unwrap();
+    assert!(rt.request_output(NodeId(3), "out", &frame(2)).is_err());
+    assert_eq!(rt.output_version(NodeId(2), "out"), Some(before));
+
+    doc.nodes[1]
+        .params
+        .insert("fail".into(), ParamValue::Bool(false));
+    rt.sync(&doc).unwrap();
+    rt.request_output(NodeId(3), "out", &frame(3)).unwrap();
+    assert_ne!(rt.output_version(NodeId(2), "out"), Some(before));
+}
+
+#[test]
 fn cycle_rejected_at_sync() {
     let doc = Document {
         format_version: 1,

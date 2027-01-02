@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -26,17 +27,45 @@ struct PoolInner {
 pub struct TexturePool {
     inner: Arc<Mutex<PoolInner>>,
     budget: u64,
+    /// Bytes allocated across every pool sharing one GPU context budget.
+    shared_allocated: Arc<AtomicU64>,
 }
 
 impl TexturePool {
     pub fn new(budget_bytes: u64) -> Self {
+        Self::with_shared_budget(budget_bytes, Arc::new(AtomicU64::new(0)))
+    }
+
+    /// Creates a pool whose allocations count against a caller-owned shared
+    /// counter (used by the editor's runtime + viewer contexts).
+    pub fn with_shared_budget(budget_bytes: u64, shared_allocated: Arc<AtomicU64>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PoolInner {
                 next_id: 1,
                 ..PoolInner::default()
             })),
             budget: budget_bytes,
+            shared_allocated,
         }
+    }
+
+    /// Reserves `needed` bytes from the shared budget; false if the total
+    /// across attached pools would exceed the budget.
+    fn try_reserve(&self, needed: u64) -> bool {
+        let mut reserved = false;
+        let _ = self.shared_allocated.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |cur| {
+                if cur.saturating_add(needed) <= self.budget {
+                    reserved = true;
+                    Some(cur + needed)
+                } else {
+                    None
+                }
+            },
+        );
+        reserved
     }
 
     pub fn budget(&self) -> u64 {
@@ -142,7 +171,9 @@ impl TexturePool {
             if let Some(h) = self.pop_free(&mut g, &key, &owner) {
                 return Ok(h);
             }
-            if g.allocated_bytes + needed > self.budget {
+            if !self.try_reserve(needed) {
+                // Pending fences may return a free texture; otherwise the
+                // shared budget across pools is exhausted.
                 let oldest = g.pending.iter().filter_map(|p| p.last_submission.clone()).next();
                 if let Some(idx) = oldest {
                     let _ = device.poll(wgpu::PollType::Wait {
@@ -154,7 +185,7 @@ impl TexturePool {
                 if let Some(h) = self.pop_free(&mut g, &key, &owner) {
                     return Ok(h);
                 }
-                if g.allocated_bytes + needed > self.budget {
+                if !self.try_reserve(needed) {
                     return Err(GpuError::BudgetExceeded {
                         requested: needed,
                         budget: self.budget,
@@ -199,6 +230,14 @@ impl TexturePool {
 
     pub fn used_bytes(&self) -> u64 {
         self.lock_inner().allocated_bytes
+    }
+
+    pub fn shared_allocated(&self) -> u64 {
+        self.shared_allocated.load(Ordering::Acquire)
+    }
+
+    pub fn shared_counter(&self) -> Arc<AtomicU64> {
+        self.shared_allocated.clone()
     }
 
     pub fn live_count(&self) -> usize {

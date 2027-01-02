@@ -86,6 +86,22 @@ impl HotReloadState {
     }
 }
 
+/// Log lines and toast produced when the hot-reload error set changes.
+/// Returns (new log lines, optional toast text); empty when unchanged.
+pub fn reload_error_change(prev: &[String], errs: &[String]) -> (Vec<String>, Option<String>) {
+    if prev == errs {
+        return (Vec::new(), None);
+    }
+    if errs.is_empty() {
+        return (vec!["shader reload: ok".into()], None);
+    }
+    let lines = errs
+        .iter()
+        .map(|e| format!("shader reload error: {e}"))
+        .collect();
+    (lines, errs.first().map(|e| format!("shader reload error: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,6 +137,20 @@ mod tests {
         assert!(h.due(0.5));
         assert!(!h.due(0.7));
         assert!(h.due(1.0));
+    }
+
+    #[test]
+    fn reload_error_change_logs_only_on_change() {
+        let prev = vec!["color.wgsl: bad".to_string()];
+        let (lines, toast) = reload_error_change(&prev, &prev);
+        assert!(lines.is_empty() && toast.is_none());
+        let next = vec!["color.wgsl: worse".to_string()];
+        let (lines, toast) = reload_error_change(&prev, &next);
+        assert_eq!(lines, vec!["shader reload error: color.wgsl: worse".to_string()]);
+        assert_eq!(toast.unwrap(), "shader reload error: color.wgsl: worse");
+        let (lines, toast) = reload_error_change(&next, &[]);
+        assert_eq!(lines, vec!["shader reload: ok".to_string()]);
+        assert!(toast.is_none());
     }
 
     #[test]

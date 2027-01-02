@@ -6,9 +6,12 @@ pub mod comp;
 pub mod composite;
 pub mod feedback;
 pub mod image;
+pub mod hand_tracking;
 pub mod matte;
 pub mod output;
 pub mod resize;
+pub mod switch;
+pub mod tracks_channel;
 pub mod transform;
 
 use crate::error::{CookError, GraphError};
@@ -31,6 +34,9 @@ pub fn register_core_ops(registry: &mut NodeRegistry) -> Result<(), GraphError> 
     registry.register(capture::spec())?;
     registry.register(camera::spec())?;
     registry.register(matte::spec())?;
+    registry.register(hand_tracking::spec())?;
+    registry.register(tracks_channel::spec())?;
+    registry.register(switch::spec())?;
     registry.register(comp::comp_spec())?;
     registry.register(comp::comp_in_spec())?;
     registry.register(comp::comp_out_spec())?;
@@ -78,6 +84,27 @@ pub(crate) fn input_texture<'a>(
     }
 }
 
+/// A source restart is a decreasing source frame id on a tagged stream
+/// (e.g. camera restarted or a new file started at id 1). A repeated id is a
+/// held frame, not a restart.
+pub(crate) fn source_restarted(prev: Option<u64>, cur: Option<u64>) -> bool {
+    matches!((prev, cur), (Some(p), Some(c)) if c < p)
+}
+
+pub(crate) fn resolve_tracks_spec(
+    inputs: &[Option<Value>],
+    idx: usize,
+) -> Result<crate::graph::value::Tracks, CookError> {
+    match inputs.get(idx).and_then(|v| v.as_ref()) {
+        Some(Value::Tracks(t)) => Ok(t.clone()),
+        Some(other) => Err(CookError::Error(format!(
+            "input #{idx} expected Tracks, got {:?}",
+            other.port_type()
+        ))),
+        None => Err(CookError::Error(format!("input #{idx} not connected"))),
+    }
+}
+
 pub(crate) fn require_gpu<'a>(ctx: &'a mut NodeCookCtx<'_>) -> Result<&'a mut GpuContext, CookError> {
     ctx.gpu
         .as_deref_mut()
@@ -93,4 +120,19 @@ pub(crate) fn color_value(
         source_frame_id,
         color_space: ColorSpace::Srgb,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::source_restarted;
+
+    #[test]
+    fn source_restart_detected_only_on_non_advancing_ids() {
+        assert!(source_restarted(Some(10), Some(1)));
+        assert!(!source_restarted(Some(10), Some(10)));
+        assert!(!source_restarted(Some(10), Some(11)));
+        assert!(!source_restarted(None, Some(1)));
+        assert!(!source_restarted(Some(10), None));
+        assert!(!source_restarted(None, None));
+    }
 }

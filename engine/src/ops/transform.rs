@@ -6,6 +6,7 @@ use crate::gpu::pipeline::{BindGroupLayoutDesc, BindingDesc};
 use crate::graph::node::{Node, NodeCookCtx, NodeSpec, Outputs, PortSpec};
 use crate::graph::param::{ParamSchema, ParamSpec, ParamType, ParamValue};
 use crate::graph::value::PortType;
+use crate::graph::value::{ControlValue, Value};
 use crate::ops::{color_value, float_param, input_texture, int_param, require_gpu};
 
 #[repr(C)]
@@ -30,10 +31,16 @@ pub fn spec() -> NodeSpec {
         kind: "core.transform".into(),
         version: 1,
         display_name: "Transform".into(),
-        inputs: vec![PortSpec {
-            name: "image".into(),
-            ty: PortType::Texture,
-        }],
+        inputs: vec![
+            PortSpec {
+                name: "image".into(),
+                ty: PortType::Texture,
+            },
+            PortSpec {
+                name: "move".into(),
+                ty: PortType::Control,
+            },
+        ],
         outputs: vec![PortSpec {
             name: "image".into(),
             ty: PortType::Texture,
@@ -44,6 +51,7 @@ pub fn spec() -> NodeSpec {
             float_param("rotate_deg", 0.0, -360.0, 360.0, 1.0),
             float_param("scale_x", 1.0, 0.01, 16.0, 0.05),
             float_param("scale_y", 1.0, 0.01, 16.0, 0.05),
+            float_param("move_gain", 1.0, -4.0, 4.0, 0.05),
             int_param("width", 0, 0, 8192),
             int_param("height", 0, 0, 8192),
             ParamSpec {
@@ -58,6 +66,14 @@ pub fn spec() -> NodeSpec {
         time_dependent: false,
         factory: |_| Box::new(TransformNode::default()),
     }
+}
+
+/// Pixel offset added by a Control Vec2 `move` input (center = no shift).
+pub fn move_offset_px(move_value: [f32; 2], out_w: f32, out_h: f32, gain: f32) -> [f32; 2] {
+    [
+        (move_value[0] - 0.5) * out_w * gain,
+        (move_value[1] - 0.5) * out_h * gain,
+    ]
 }
 
 #[derive(Default)]
@@ -82,8 +98,27 @@ impl Node for TransformNode {
             0 => src.handle.desc().height,
             h => h as u32,
         };
-        let tx = get_f("translate_x")? as f32;
-        let ty = get_f("translate_y")? as f32;
+        let move_gain = get_f("move_gain")? as f32;
+        let move_offset = match ctx.inputs.get(1).and_then(|v| v.as_ref()) {
+            None => [0.0f32; 2],
+            Some(Value::Control(ControlValue::Vec2(v))) => [
+                (v[0] - 0.5) * out_w as f32 * move_gain,
+                (v[1] - 0.5) * out_h as f32 * move_gain,
+            ],
+            Some(Value::Control(other)) => {
+                return Err(CookError::Error(format!(
+                    "transform: move expects Control Vec2, got {other:?}"
+                )))
+            }
+            Some(other) => {
+                return Err(CookError::Error(format!(
+                    "transform: move expects Control Vec2, got {:?}",
+                    other.port_type()
+                )))
+            }
+        };
+        let tx = get_f("translate_x")? as f32 + move_offset[0];
+        let ty = get_f("translate_y")? as f32 + move_offset[1];
         let rad = (get_f("rotate_deg")? as f32).to_radians();
         let src_w = src.handle.desc().width as f32;
         let src_h = src.handle.desc().height as f32;
@@ -192,5 +227,17 @@ impl Node for TransformNode {
         gpu.run_fullscreen_to_texture(&mut encoder, &pipeline, &bind_group, &dst);
         gpu.submit_marked(encoder, &[&src.handle, &dst]);
         Ok(vec![color_value(dst, src.source_frame_id)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_offset_centers_on_half_and_scales_to_output() {
+        assert_eq!(move_offset_px([0.5, 0.5], 1280.0, 720.0, 1.0), [0.0, 0.0]);
+        assert_eq!(move_offset_px([1.0, 0.0], 1280.0, 720.0, 1.0), [640.0, -360.0]);
+        assert_eq!(move_offset_px([0.75, 0.5], 100.0, 50.0, 2.0), [50.0, 0.0]);
     }
 }

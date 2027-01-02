@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use crate::error::GpuError;
@@ -38,12 +39,35 @@ impl GpuContext {
         info: wgpu::AdapterInfo,
         config: GpuConfig,
     ) -> Self {
+        Self::from_device_sharing_budget(
+            device,
+            queue,
+            info,
+            config,
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    /// Creates a context whose texture pool counts allocations against
+    /// `shared_allocated`, so two contexts (editor viewer + graph runtime)
+    /// enforce one combined `texture_budget_bytes`.
+    pub fn from_device_sharing_budget(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        info: wgpu::AdapterInfo,
+        config: GpuConfig,
+        shared_allocated: Arc<AtomicU64>,
+    ) -> Self {
         let timer = crate::gpu::timer::GpuTimer::new(&device, &queue);
+        let pool = TexturePool::with_shared_budget(
+            config.texture_budget_bytes,
+            shared_allocated,
+        );
         Self {
             device,
             queue,
             info,
-            pool: TexturePool::new(config.texture_budget_bytes),
+            pool,
             config,
             io_counters: Mutex::new((0, 0)),
             phase_micros: Mutex::new((0, 0)),
@@ -115,6 +139,16 @@ impl GpuContext {
 
     pub fn bytes_used(&self) -> u64 {
         self.pool.used_bytes()
+    }
+
+    /// Bytes allocated across all contexts sharing this context's budget.
+    pub fn shared_allocated_bytes(&self) -> u64 {
+        self.pool.shared_allocated()
+    }
+
+    /// Handle to this context's budget counter for `from_device_sharing_budget`.
+    pub fn shared_budget_counter(&self) -> Arc<AtomicU64> {
+        self.pool.shared_counter()
     }
 
     pub fn poll(&self) {

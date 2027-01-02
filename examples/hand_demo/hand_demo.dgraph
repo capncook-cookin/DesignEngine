@@ -1,0 +1,102 @@
+{
+  "format_version": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "core.camera",
+      "kind_version": 1,
+      "name": "Webcam",
+      "pos": [0.0, 80.0],
+      "params": { "device_index": 0, "width": 1280, "height": 720 },
+      "bypass": false
+    },
+    {
+      "id": 2,
+      "kind": "core.hand_tracking",
+      "kind_version": 1,
+      "name": "Hand Tracking",
+      "pos": [240.0, 80.0],
+      "params": {
+        "palm_model_path": "examples/hand_demo/models/hand_detector.onnx",
+        "landmark_model_path": "examples/hand_demo/models/hand_landmarks_detector.onnx",
+        "max_hands": 2,
+        "min_palm_confidence": 0.5,
+        "min_hand_confidence": 0.5
+      },
+      "bypass": false
+    },
+    {
+      "id": 3,
+      "kind": "core.tracks_channel",
+      "kind_version": 1,
+      "name": "Index Tip XY",
+      "pos": [500.0, 0.0],
+      "params": { "hand": 0, "landmark": "index_tip", "component": "xy" },
+      "bypass": false
+    },
+    {
+      "id": 4,
+      "kind": "core.tracks_channel",
+      "kind_version": 1,
+      "name": "Index Tip X",
+      "pos": [500.0, 180.0],
+      "params": { "hand": 0, "landmark": "index_tip", "component": "x" },
+      "bypass": false
+    },
+    {
+      "id": 5,
+      "kind": "core.image",
+      "kind_version": 1,
+      "name": "Cover",
+      "pos": [500.0, 360.0],
+      "params": { "path": "examples/hand_demo/assets/cover.png" },
+      "bypass": false
+    },
+    {
+      "id": 6,
+      "kind": "core.transform",
+      "kind_version": 1,
+      "name": "Move Cover",
+      "pos": [740.0, 260.0],
+      "params": {
+        "width": 1280,
+        "height": 720,
+        "scale_x": 0.4,
+        "scale_y": 0.4,
+        "fit": "contain",
+        "move_gain": 1.0
+      },
+      "bypass": false
+    },
+    {
+      "id": 7,
+      "kind": "core.switch",
+      "kind_version": 1,
+      "name": "Finger Switch",
+      "pos": [980.0, 100.0],
+      "params": { "threshold": 0.5, "select_default": false },
+      "bypass": false
+    },
+    {
+      "id": 8,
+      "kind": "core.output",
+      "kind_version": 1,
+      "name": "Output",
+      "pos": [1220.0, 100.0],
+      "params": {},
+      "bypass": false,
+      "display": true
+    }
+  ],
+  "wires": [
+    { "from_node": 1, "from_port": "image", "to_node": 2, "to_port": "image" },
+    { "from_node": 2, "from_port": "tracks", "to_node": 3, "to_port": "tracks" },
+    { "from_node": 2, "from_port": "tracks", "to_node": 4, "to_port": "tracks" },
+    { "from_node": 3, "from_port": "value", "to_node": 6, "to_port": "move" },
+    { "from_node": 5, "from_port": "image", "to_node": 6, "to_port": "image" },
+    { "from_node": 2, "from_port": "preview", "to_node": 7, "to_port": "a" },
+    { "from_node": 6, "from_port": "image", "to_node": 7, "to_port": "b" },
+    { "from_node": 4, "from_port": "value", "to_node": 7, "to_port": "select" },
+    { "from_node": 7, "from_port": "image", "to_node": 8, "to_port": "image" }
+  ]
+}
